@@ -1,0 +1,261 @@
+const mockConfig = { claude: { overloadHandling: { enabled: 0 } } }
+const mockRedisStore = new Map()
+const mockRedisDel = jest.fn(async (key) => {
+  mockRedisStore.delete(key)
+  return 1
+})
+const mockRedisGet = jest.fn(async (key) => mockRedisStore.get(key) || null)
+const mockRedisSetex = jest.fn(async (key, _ttl, val) => {
+  mockRedisStore.set(key, val)
+  return 'OK'
+})
+const mockRedisTtl = jest.fn(async () => 15 * 24 * 3600)
+const mockRedisExpire = jest.fn(async () => 1)
+
+jest.mock('../config/config', () => mockConfig)
+jest.mock('../src/services/account/claudeAccountService', () => ({
+  isAccountRateLimited: jest.fn(async () => false),
+  isAccountModelRateLimited: jest.fn(async () => false),
+  isAccountOverloaded: jest.fn(async () => false),
+  clearExpiredModelRateLimit: jest.fn(async () => ({ success: true })),
+  getAccountRateLimitInfo: jest.fn(async () => ({ rateLimitEndAt: null })),
+  getAccountModelRateLimitInfo: jest.fn(async () => ({ resetAt: null }))
+}))
+jest.mock('../src/services/account/claudeConsoleAccountService', () => ({
+  getAllAccounts: jest.fn(async () => [
+    {
+      id: 'console-1',
+      name: 'Console-1',
+      isActive: true,
+      status: 'active',
+      accountType: 'shared',
+      schedulable: true,
+      priority: 50,
+      maxConcurrentTasks: 0
+    }
+  ]),
+  isAccountBlocked: jest.fn(async () => false),
+  isAccountQuotaExceeded: jest.fn(async () => false),
+  isSubscriptionExpired: jest.fn(() => false),
+  checkQuotaUsage: jest.fn(async () => {}),
+  isAccountRateLimited: jest.fn(async () => false)
+}))
+jest.mock('../src/services/account/bedrockAccountService', () => ({
+  getAllAccounts: jest.fn(async () => ({ success: true, data: [] }))
+}))
+jest.mock('../src/services/account/ccrAccountService', () => ({
+  getAllAccounts: jest.fn(async () => [])
+}))
+jest.mock('../src/services/accountGroupService', () => ({}))
+jest.mock('../src/models/redis', () => ({
+  getAllClaudeAccounts: jest.fn(async () => []),
+  getClaudeAccount: jest.fn(async () => null),
+  getClientSafe: () => ({
+    get: mockRedisGet,
+    setex: mockRedisSetex,
+    del: mockRedisDel,
+    ttl: mockRedisTtl,
+    expire: mockRedisExpire
+  }),
+  getSessionAccountMapping: jest.fn(async () => null),
+  deleteSessionAccountMapping: jest.fn(async () => {})
+}))
+jest.mock('../src/utils/logger', () => ({
+  debug: jest.fn(),
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn(),
+  success: jest.fn()
+}))
+jest.mock('../src/utils/upstreamErrorHelper', () => ({
+  isTempUnavailable: jest.fn(async () => false)
+}))
+
+const claudeAccountService = require('../src/services/account/claudeAccountService')
+const redis = require('../src/models/redis')
+const scheduler = require('../src/services/scheduler/unifiedClaudeScheduler')
+const { loadTracker } = require('../src/services/scheduler/claudeAccountScorer')
+
+const futureIso = (hours) => new Date(Date.now() + hours * 3600 * 1000).toISOString()
+
+const makeOfficialAccount = (id, u7d, hoursLeft) => ({
+  id,
+  name: id,
+  isActive: 'true',
+  status: 'active',
+  accountType: 'shared',
+  schedulable: 'true',
+  priority: '50',
+  claudeSevenDayUtilization: String(u7d),
+  claudeSevenDayResetsAt: futureIso(hoursLeft)
+})
+
+const apiKeyData = { id: 'key-pool', name: 'pool-shared' }
+
+describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', () => {
+  const originalStickyMax = process.env.CLAUDE_STICKY_MAX_INFLIGHT
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    mockRedisStore.clear()
+    loadTracker.reset()
+    delete process.env.CLAUDE_STICKY_MAX_INFLIGHT
+    claudeAccountService.isAccountRateLimited.mockResolvedValue(false)
+    claudeAccountService.isAccountModelRateLimited.mockResolvedValue(false)
+    claudeAccountService.isAccountOverloaded.mockResolvedValue(false)
+  })
+
+  afterAll(() => {
+    if (originalStickyMax !== undefined) {
+      process.env.CLAUDE_STICKY_MAX_INFLIGHT = originalStickyMax
+    } else {
+      delete process.env.CLAUDE_STICKY_MAX_INFLIGHT
+    }
+  })
+
+  test('preserves healthy sticky mapping below sticky concurrency threshold', async () => {
+    const acctA = makeOfficialAccount('acct-a', 50, 100)
+    const acctB = makeOfficialAccount('acct-b', 40, 24)
+    redis.getAllClaudeAccounts.mockResolvedValue([acctA, acctB])
+    redis.getClaudeAccount.mockImplementation(async (id) => (id === 'acct-a' ? acctA : acctB))
+
+    await scheduler.setSessionMapping('sess-1', 'acct-a', 'claude-official')
+    const picked = await scheduler.selectAccountForApiKey(apiKeyData, 'sess-1', 'claude-opus-5-6')
+
+    expect(picked).toEqual({ accountId: 'acct-a', accountType: 'claude-official' })
+    // Synchronously reserves load for sticky hit
+    expect(loadTracker.getEffectiveLoad('acct-a')).toBe(1)
+  })
+
+  test('spills saturated sticky session to less-loaded account without overwriting sticky mapping', async () => {
+    process.env.CLAUDE_STICKY_MAX_INFLIGHT = '2'
+    const acctA = makeOfficialAccount('acct-a', 40, 48)
+    const acctB = makeOfficialAccount('acct-b', 50, 100)
+    redis.getAllClaudeAccounts.mockResolvedValue([acctA, acctB])
+    redis.getClaudeAccount.mockImplementation(async (id) => (id === 'acct-a' ? acctA : acctB))
+
+    await scheduler.setSessionMapping('sess-busy', 'acct-a', 'claude-official')
+    const rel1 = loadTracker.acquireInflight('acct-a')
+    const rel2 = loadTracker.acquireInflight('acct-a')
+
+    mockRedisSetex.mockClear()
+    mockRedisDel.mockClear()
+
+    const picked = await scheduler.selectAccountForApiKey(
+      apiKeyData,
+      'sess-busy',
+      'claude-opus-5-6',
+      null,
+      { onlyAccountTypes: ['claude-official'] }
+    )
+
+    expect(picked).toEqual({ accountId: 'acct-b', accountType: 'claude-official', spilled: true })
+    // Original sticky mapping must remain intact on acct-a
+    expect(mockRedisSetex).not.toHaveBeenCalled()
+    expect(mockRedisDel).not.toHaveBeenCalled()
+    const mapped = await scheduler._getSessionMapping('sess-busy')
+    expect(mapped.accountId).toBe('acct-a')
+
+    rel1()
+    rel2()
+  })
+
+  test('conditional clearSessionMapping only deletes when mapping matches expectedAccountId', async () => {
+    await scheduler.setSessionMapping('sess-race', 'acct-b', 'claude-official')
+    mockRedisDel.mockClear()
+
+    // Late failure on acct-a must NOT wipe newer healthy mapping to acct-b
+    await scheduler.clearSessionMapping('sess-race', 'acct-a')
+    expect(mockRedisDel).not.toHaveBeenCalled()
+    expect((await scheduler._getSessionMapping('sess-race')).accountId).toBe('acct-b')
+
+    // Matching expectedAccountId deletes mapping
+    await scheduler.clearSessionMapping('sess-race', 'acct-b')
+    expect(mockRedisDel).toHaveBeenCalledTimes(1)
+  })
+
+  test('onlyAccountTypes restricts failover selection strictly to claude-official (never console)', async () => {
+    const acctA = makeOfficialAccount('acct-a', 30, 48)
+    redis.getAllClaudeAccounts.mockResolvedValue([acctA])
+
+    await expect(
+      scheduler.selectAccountForApiKey(apiKeyData, 'sess-failover', 'claude-opus-5-6', null, {
+        excludeAccountIds: new Set(['acct-a']),
+        bypassSticky: true,
+        persistSticky: false,
+        onlyAccountTypes: ['claude-official']
+      })
+    ).rejects.toThrow(/No available Claude accounts/)
+  })
+
+  test('skips overloaded official accounts when isAccountOverloaded returns true', async () => {
+    const acctA = makeOfficialAccount('acct-a', 40, 24)
+    const acctB = makeOfficialAccount('acct-b', 40, 120)
+    redis.getAllClaudeAccounts.mockResolvedValue([acctA, acctB])
+    claudeAccountService.isAccountOverloaded.mockImplementation(async (id) => id === 'acct-a')
+
+    const picked = await scheduler.selectAccountForApiKey(
+      apiKeyData,
+      null,
+      'claude-opus-5-6',
+      null,
+      { onlyAccountTypes: ['claude-official'] }
+    )
+    expect(picked).toEqual({ accountId: 'acct-b', accountType: 'claude-official' })
+  })
+
+  test('concurrent sticky selections reserve synchronously before TTL renewal to prevent burst overshoot', async () => {
+    process.env.CLAUDE_STICKY_MAX_INFLIGHT = '4'
+    const acctA = makeOfficialAccount('acct-a', 40, 48)
+    const acctB = makeOfficialAccount('acct-b', 40, 48)
+    redis.getAllClaudeAccounts.mockResolvedValue([acctA, acctB])
+    redis.getClaudeAccount.mockImplementation(async (id) => (id === 'acct-a' ? acctA : acctB))
+
+    await scheduler.setSessionMapping('sess-concurrent', 'acct-a', 'claude-official')
+    // Simulate 3 active inflight requests already on acct-a (1 slot below threshold 4)
+    const r1 = loadTracker.acquireInflight('acct-a')
+    const r2 = loadTracker.acquireInflight('acct-a')
+    const r3 = loadTracker.acquireInflight('acct-a')
+
+    // Slow down TTL check so all 5 concurrent calls overlap
+    mockRedisTtl.mockImplementation(
+      () => new Promise((resolve) => setTimeout(() => resolve(100), 15))
+    )
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        scheduler.selectAccountForApiKey(apiKeyData, 'sess-concurrent', 'claude-opus-5-6', null, {
+          onlyAccountTypes: ['claude-official']
+        })
+      )
+    )
+
+    const pickedA = results.filter((r) => r.accountId === 'acct-a')
+    const spilledToB = results.filter((r) => r.accountId === 'acct-b' && r.spilled === true)
+    expect(pickedA).toHaveLength(1)
+    expect(spilledToB).toHaveLength(4)
+
+    r1()
+    r2()
+    r3()
+  })
+
+  test('bound claude-console account is ignored when onlyAccountTypes restricts to claude-official', async () => {
+    const acctA = makeOfficialAccount('acct-a', 40, 48)
+    redis.getAllClaudeAccounts.mockResolvedValue([acctA])
+    const keyWithBoundConsole = {
+      id: 'key-mixed',
+      name: 'mixed',
+      claudeConsoleAccountId: 'console-1'
+    }
+
+    const picked = await scheduler.selectAccountForApiKey(
+      keyWithBoundConsole,
+      null,
+      'claude-opus-5-6',
+      null,
+      { onlyAccountTypes: ['claude-official'] }
+    )
+    expect(picked).toEqual({ accountId: 'acct-a', accountType: 'claude-official' })
+  })
+})

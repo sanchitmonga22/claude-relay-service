@@ -382,6 +382,109 @@ const markTempUnavailable = async (
   }
 }
 
+const SETEX_IF_LONGER_LUA = `
+local cur = redis.call('TTL', KEYS[1])
+local target = tonumber(ARGV[1])
+if cur >= target then
+  return {0, cur}
+end
+redis.call('SETEX', KEYS[1], target, ARGV[2])
+return {1, target}
+`
+
+// 标记账户为临时不可用（原子 Lua 比较 TTL，仅在新的 TTL 长于现有冷却时写入，避免短冷却削弱 401/403 等长保护）
+const markTempUnavailableIfLonger = async (
+  accountId,
+  accountType,
+  statusCode,
+  customTtl = null,
+  context = null
+) => {
+  try {
+    const errorType = classifyError(statusCode)
+    if (!errorType) {
+      return { success: false, reason: 'not_a_pausable_error' }
+    }
+
+    const policy = await getAccountTempUnavailablePolicy(accountId, accountType)
+    const policyDecision = resolveAccountTtlOverride({
+      policy,
+      statusCode,
+      errorType
+    })
+
+    if (policyDecision.skip) {
+      logger.info(
+        `⏭️ [UpstreamError] Skip temp-unavailable (if longer) for account ${accountId} (${accountType}), reason: ${policyDecision.reason}`
+      )
+      return { success: true, skipped: true, reason: policyDecision.reason }
+    }
+
+    const ttlConfig = getTtlConfig()
+    const parsedCustomTtl = Number(customTtl)
+    let ttlSeconds
+    if (Number.isFinite(parsedCustomTtl) && parsedCustomTtl > 0) {
+      ttlSeconds = Math.min(Math.ceil(parsedCustomTtl), ttlConfig.max_custom)
+    } else {
+      ttlSeconds = ttlConfig[errorType]
+    }
+    if (
+      Number.isFinite(policyDecision.ttlOverrideSeconds) &&
+      policyDecision.ttlOverrideSeconds > 0
+    ) {
+      ttlSeconds = policyDecision.ttlOverrideSeconds
+    }
+
+    const markedAtIso = new Date().toISOString()
+    const expiresAtIso = new Date(Date.now() + ttlSeconds * 1000).toISOString()
+    const payload = JSON.stringify({
+      statusCode,
+      errorType,
+      markedAt: markedAtIso,
+      ttlSeconds,
+      cooldownSeconds: ttlSeconds,
+      expiresAt: expiresAtIso
+    })
+
+    const redis = getRedis()
+    const client = redis.getClientSafe()
+    const key = `${TEMP_UNAVAILABLE_PREFIX}:${accountType}:${accountId}`
+
+    if (typeof client.eval === 'function') {
+      const result = await client.eval(SETEX_IF_LONGER_LUA, 1, key, String(ttlSeconds), payload)
+      const written = Array.isArray(result) ? Number(result[0]) === 1 : Boolean(result)
+      const effectiveTtl = Array.isArray(result) ? Number(result[1]) : ttlSeconds
+      if (!written) {
+        logger.debug(
+          `⏭️ [UpstreamError] Preserving longer temp-unavailable TTL (${effectiveTtl}s >= ${ttlSeconds}s) for ${accountType}:${accountId}`
+        )
+        return { success: true, preserved: true, ttlSeconds: effectiveTtl }
+      }
+    } else {
+      const existingTtl = await client.ttl(key)
+      if (existingTtl > 0 && existingTtl >= ttlSeconds) {
+        logger.debug(
+          `⏭️ [UpstreamError] Preserving longer temp-unavailable TTL (${existingTtl}s >= ${ttlSeconds}s) for ${accountType}:${accountId}`
+        )
+        return { success: true, preserved: true, ttlSeconds: existingTtl }
+      }
+      await client.setex(key, ttlSeconds, payload)
+    }
+
+    logger.warn(
+      `⏱️ [UpstreamError] Account ${accountId} (${accountType}) marked temporarily unavailable for ${ttlSeconds}s (${statusCode} ${errorType}), recovers at ${expiresAtIso}`
+    )
+    recordErrorHistory(accountId, accountType, statusCode, errorType, context).catch(() => {})
+    return { success: true, ttlSeconds, errorType, expiresAt: expiresAtIso }
+  } catch (error) {
+    logger.error(
+      `❌ [UpstreamError] Failed to mark account ${accountId} temporarily unavailable (if longer):`,
+      error
+    )
+    return { success: false }
+  }
+}
+
 // 检查账户是否临时不可用
 const isTempUnavailable = async (accountId, accountType) => {
   try {
@@ -514,6 +617,7 @@ const sanitizeErrorForClient = (errorData) => {
 
 module.exports = {
   markTempUnavailable,
+  markTempUnavailableIfLonger,
   isTempUnavailable,
   clearTempUnavailable,
   getAllTempUnavailable,
