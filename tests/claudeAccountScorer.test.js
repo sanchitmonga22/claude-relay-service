@@ -4,6 +4,8 @@ const {
   computeEffectiveScore,
   rankClaudeAccounts,
   selectWeightedAccount,
+  getStickyMaxInflight,
+  DEFAULT_STICKY_MAX_INFLIGHT,
   FALLBACK_ACTIVE_SCORE,
   FALLBACK_INACTIVE_SCORE
 } = require('../src/services/scheduler/claudeAccountScorer')
@@ -324,5 +326,18 @@ describe('claudeAccountScorer', () => {
       expect(picked.id).toBe('c-high')
     }
     expect(tracker.getEffectiveLoad('c-high', NOW)).toBe(0)
+  })
+
+  test('defaults sticky max inflight to 10 to preserve prompt cache under normal concurrency', () => {
+    const prev = process.env.CLAUDE_STICKY_MAX_INFLIGHT
+    delete process.env.CLAUDE_STICKY_MAX_INFLIGHT
+    try {
+      expect(DEFAULT_STICKY_MAX_INFLIGHT).toBe(10)
+      expect(getStickyMaxInflight()).toBe(10)
+    } finally {
+      if (prev !== undefined) {
+        process.env.CLAUDE_STICKY_MAX_INFLIGHT = prev
+      }
+    }
   })
 })
