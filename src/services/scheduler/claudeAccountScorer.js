@@ -305,12 +305,17 @@ function selectWeightedAccount(accounts, options = {}) {
     return sortAccountsByPriority([...accounts])[0]
   }
 
+  // Strictly exclude non-active seats (e.g. status='created') whenever any active OAuth seat exists,
+  // while still falling back gracefully if no active seat is available.
+  const activeOfficial = officialAccounts.filter((acc) => !acc.status || acc.status === 'active')
+  const candidatePool = activeOfficial.length > 0 ? activeOfficial : officialAccounts
+
   // When mixed pools exist, honor higher-priority non-OAuth accounts if strictly prioritized above all OAuth seats.
   const allSorted = sortAccountsByPriority([...accounts])
   const bestOverall = allSorted[0]
   if (!isOfficialOAuthAccount(bestOverall)) {
     const bestOfficialPriority = Math.min(
-      ...officialAccounts.map((acc) => parseInt(acc.priority, 10) || 50)
+      ...candidatePool.map((acc) => parseInt(acc.priority, 10) || 50)
     )
     const bestNonOfficialPriority = parseInt(bestOverall.priority, 10) || 50
     if (bestNonOfficialPriority < bestOfficialPriority) {
@@ -318,7 +323,7 @@ function selectWeightedAccount(accounts, options = {}) {
     }
   }
 
-  const ranked = rankClaudeAccounts(officialAccounts, { requestedModelFamily, nowMs, tracker })
+  const ranked = rankClaudeAccounts(candidatePool, { requestedModelFamily, nowMs, tracker })
   const positive = ranked.filter((entry) => entry.effectiveScore > 0)
 
   let chosen

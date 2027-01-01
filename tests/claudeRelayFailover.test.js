@@ -843,4 +843,183 @@ describe('claudeRelayService pre-output HTTP failover (local TLS upstream E2E)',
     expect(unifiedClaudeScheduler.clearSessionMapping).not.toHaveBeenCalled()
     expect(unifiedClaudeScheduler.markAccountRateLimited).not.toHaveBeenCalled()
   })
+
+  test('non-streaming E2E: account A 401 pauses account A, clears sticky mapping, and fails over to account B 200', async () => {
+    upstreamHandler = (req, res) => {
+      if (req.headers.authorization === 'Bearer token-acct-a') {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            type: 'error',
+            error: { type: 'authentication_error', message: 'OAuth token has expired.' }
+          })
+        )
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          id: 'msg_401_recovered',
+          model: 'claude-opus-5-6',
+          content: [{ type: 'text', text: 'recovered from 401' }],
+          usage: { input_tokens: 15, output_tokens: 6 }
+        })
+      )
+    }
+
+    unifiedClaudeScheduler.selectAccountForApiKey.mockResolvedValue({
+      accountId: 'acct-b',
+      accountType: 'claude-official'
+    })
+
+    const onAccountSelected = jest.fn(async () => {})
+    const clientReq = new EventEmitter()
+    const clientRes = createMockResponseStream()
+    const resp = await claudeRelayService.relayRequest(
+      {
+        model: 'claude-opus-5-6',
+        metadata: { user_id: 'user_abc_account__session_401-nonstream' },
+        messages: [{ role: 'user', content: 'hello' }]
+      },
+      { id: 'key-1', name: 'pool-shared' },
+      clientReq,
+      clientRes,
+      {},
+      {
+        initialAccount: { accountId: 'acct-a', accountType: 'claude-official' },
+        onAccountSelected
+      }
+    )
+
+    expect(resp.statusCode).toBe(200)
+    expect(resp.accountId).toBe('acct-b')
+    expect(JSON.parse(resp.body).content[0].text).toBe('recovered from 401')
+    expect(mockRedisTtls.get('temp_unavailable:claude-official:acct-a')).toBeGreaterThan(0)
+    expect(unifiedClaudeScheduler.clearSessionMapping).toHaveBeenCalledWith(
+      expect.any(String),
+      'acct-a'
+    )
+    expect(unifiedClaudeScheduler.setSessionMapping).toHaveBeenCalledWith(
+      expect.any(String),
+      'acct-b',
+      'claude-official',
+      'acct-a'
+    )
+    expect(onAccountSelected).toHaveBeenCalledWith('acct-b', 'claude-official')
+    expect(loadTracker.getInflight('acct-a')).toBe(0)
+    expect(loadTracker.getInflight('acct-b')).toBe(0)
+  })
+
+  test('streaming E2E: account A 401 pauses account A, clears sticky mapping, and fails over to account B 200 SSE', async () => {
+    const upstreamCalls = []
+    upstreamHandler = (req, res) => {
+      const auth = req.headers.authorization || ''
+      upstreamCalls.push(auth)
+      if (auth === 'Bearer token-acct-a') {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            type: 'error',
+            error: { type: 'authentication_error', message: 'OAuth token has expired.' }
+          })
+        )
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(
+        'event: message_start\n' +
+          'data: {"type":"message_start","message":{"id":"msg_401_s","model":"claude-opus-5-6","usage":{"input_tokens":30}}}\n\n'
+      )
+      res.write(
+        'event: content_block_delta\n' +
+          'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"stream ok after 401"}}\n\n'
+      )
+      res.write(
+        'event: message_delta\n' +
+          'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}\n\n'
+      )
+      res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+      res.end()
+    }
+
+    unifiedClaudeScheduler.selectAccountForApiKey.mockResolvedValue({
+      accountId: 'acct-b',
+      accountType: 'claude-official'
+    })
+
+    const responseStream = createMockResponseStream()
+    const usageCaptured = []
+    const onAccountSelected = jest.fn(async () => {})
+    await claudeRelayService.relayStreamRequestWithUsageCapture(
+      {
+        model: 'claude-opus-5-6',
+        stream: true,
+        metadata: { user_id: 'user_abc_account__session_401-stream' },
+        messages: [{ role: 'user', content: 'ping' }]
+      },
+      { id: 'key-1', name: 'pool-shared' },
+      responseStream,
+      {},
+      (usage) => usageCaptured.push(usage),
+      null,
+      {
+        initialAccount: { accountId: 'acct-a', accountType: 'claude-official' },
+        onAccountSelected
+      }
+    )
+
+    expect(upstreamCalls).toEqual(['Bearer token-acct-a', 'Bearer token-acct-b'])
+    expect(responseStream.getOutput()).toContain('stream ok after 401')
+    expect(responseStream.getOutput()).not.toContain('Claude API error')
+    expect(mockRedisTtls.get('temp_unavailable:claude-official:acct-a')).toBeGreaterThan(0)
+    expect(unifiedClaudeScheduler.clearSessionMapping).toHaveBeenCalledWith(
+      expect.any(String),
+      'acct-a'
+    )
+    expect(unifiedClaudeScheduler.setSessionMapping).toHaveBeenCalledWith(
+      expect.any(String),
+      'acct-b',
+      'claude-official',
+      'acct-a'
+    )
+    expect(usageCaptured).toHaveLength(1)
+    expect(usageCaptured[0]).toMatchObject({
+      accountId: 'acct-b',
+      input_tokens: 30,
+      output_tokens: 12
+    })
+    expect(onAccountSelected).toHaveBeenCalledWith('acct-b', 'claude-official')
+    expect(loadTracker.getInflight('acct-a')).toBe(0)
+    expect(loadTracker.getInflight('acct-b')).toBe(0)
+    expect(claudeRelayService.bodyStore.size).toBe(0)
+  })
+
+  test('dedicated API key never fails over on 401', async () => {
+    let calls = 0
+    upstreamHandler = (_req, res) => {
+      calls += 1
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          type: 'error',
+          error: { type: 'authentication_error', message: 'Invalid token' }
+        })
+      )
+    }
+
+    const clientReq = new EventEmitter()
+    const clientRes = createMockResponseStream()
+    const resp = await claudeRelayService.relayRequest(
+      { model: 'claude-opus-5-6', messages: [{ role: 'user', content: 'hello' }] },
+      { id: 'key-ded', name: 'dedicated', claudeAccountId: 'acct-ded' },
+      clientReq,
+      clientRes,
+      {},
+      { initialAccount: { accountId: 'acct-ded', accountType: 'claude-official' } }
+    )
+
+    expect(calls).toBe(1)
+    expect(resp.statusCode).toBe(401)
+    expect(unifiedClaudeScheduler.selectAccountForApiKey).not.toHaveBeenCalled()
+  })
 })

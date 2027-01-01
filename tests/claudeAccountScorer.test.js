@@ -240,6 +240,45 @@ describe('claudeAccountScorer', () => {
     expect(counts.get('acct-1')).toBeGreaterThan(counts.get('acct-4'))
   })
 
+  test('never selects non-active (created) OAuth seats when any active seat exists, and falls back only if zero active exist', () => {
+    const mixed = [
+      {
+        id: 'acct-active-1',
+        status: 'active',
+        claudeSevenDayUtilization: '50',
+        claudeSevenDayResetsAt: hoursFromNow(100)
+      },
+      {
+        id: 'acct-created-1',
+        status: 'created',
+        claudeSevenDayUtilization: '0',
+        claudeSevenDayResetsAt: hoursFromNow(12)
+      },
+      {
+        id: 'acct-created-2',
+        status: 'created'
+      }
+    ]
+
+    const draws = 1000
+    for (let i = 0; i < draws; i++) {
+      const picked = selectWeightedAccount(mixed, {
+        nowMs: NOW,
+        randomFn: () => (i + 0.5) / draws,
+        reserve: false
+      })
+      expect(picked.id).toBe('acct-active-1')
+    }
+
+    const onlyCreated = mixed.slice(1)
+    const fallbackPicked = selectWeightedAccount(onlyCreated, {
+      nowMs: NOW,
+      randomFn: () => 0.1,
+      reserve: false
+    })
+    expect(['acct-created-1', 'acct-created-2']).toContain(fallbackPicked.id)
+  })
+
   test('missing weekly reset falls back to 0.15 and saturated model-scoped weekly limit zeroes score before fallback', () => {
     const missingReset = {
       id: 'missing-reset',

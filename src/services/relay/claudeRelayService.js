@@ -122,6 +122,7 @@ class ClaudeRelayService {
 
   _isFailoverRetryableStatus(statusCode) {
     return (
+      statusCode === 401 ||
       statusCode === 429 ||
       statusCode === 529 ||
       statusCode === 502 ||
