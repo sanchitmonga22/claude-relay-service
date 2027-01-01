@@ -5,7 +5,7 @@ const MAX_RESET_HOURS = 168
 const FALLBACK_ACTIVE_SCORE = 0.15
 const FALLBACK_INACTIVE_SCORE = 0.05
 const RESERVATION_TTL_MS = 2000
-const DEFAULT_STICKY_MAX_INFLIGHT = 3
+const DEFAULT_STICKY_MAX_INFLIGHT = 10
 
 const isOfficialOAuthAccount = (account) => {
   if (!account) {
