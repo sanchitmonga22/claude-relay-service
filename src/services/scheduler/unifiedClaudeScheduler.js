@@ -11,19 +11,27 @@ const {
   getRateLimitModelFamily
 } = require('../../utils/modelHelper')
 const { isSchedulable, sortAccountsByPriority } = require('../../utils/commonHelper')
-
-// Prefer the account with the most room left in its fuller shared window.
-// Equal utilization keeps the existing priority and last-used order.
-const fullestWindow = (account) => {
-  const values = [account.claudeFiveHourUtilization, account.claudeSevenDayUtilization]
-    .map(Number)
-    .filter((value) => Number.isFinite(value))
-  return values.length ? Math.max(...values) : 0
-}
-const sortClaudeAccounts = (accounts) =>
-  sortAccountsByPriority(accounts).sort((a, b) => fullestWindow(a) - fullestWindow(b))
+const {
+  selectWeightedAccount,
+  loadTracker,
+  getStickyMaxInflight,
+  formatRoutingStats
+} = require('./claudeAccountScorer')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const config = require('../../../config/config')
+
+const toStringSet = (value) => {
+  if (!value) {
+    return null
+  }
+  if (value instanceof Set) {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return new Set(value)
+  }
+  return null
+}
 
 /**
  * Check if account is Pro (not Max)
@@ -192,8 +200,13 @@ class UnifiedClaudeScheduler {
     apiKeyData,
     sessionHash = null,
     requestedModel = null,
-    forcedAccount = null
+    forcedAccount = null,
+    options = {}
   ) {
+    const excludeSet = toStringSet(options.excludeAccountIds)
+    const allowedTypes = toStringSet(options.onlyAccountTypes)
+    const bypassSticky = Boolean(options.bypassSticky)
+    const persistSticky = options.persistSticky !== false
     try {
       // 🔒 如果有强制绑定的账户（全局会话绑定），仅 claude-official 类型受影响
       if (forcedAccount && forcedAccount.accountId && forcedAccount.accountType) {
@@ -265,7 +278,8 @@ class UnifiedClaudeScheduler {
             groupId,
             sessionHash,
             effectiveModel,
-            vendor === 'ccr'
+            vendor === 'ccr',
+            options
           )
         }
 
@@ -366,7 +380,11 @@ class UnifiedClaudeScheduler {
       }
 
       // 2. 检查Claude Console账户绑定
-      if (apiKeyData.claudeConsoleAccountId) {
+      if (
+        apiKeyData.claudeConsoleAccountId &&
+        (!allowedTypes || allowedTypes.has('claude-console')) &&
+        (!excludeSet || !excludeSet.has(apiKeyData.claudeConsoleAccountId))
+      ) {
         const boundConsoleAccount = await claudeConsoleAccountService.getAccount(
           apiKeyData.claudeConsoleAccountId
         )
@@ -402,7 +420,11 @@ class UnifiedClaudeScheduler {
       }
 
       // 3. 检查Bedrock账户绑定
-      if (apiKeyData.bedrockAccountId) {
+      if (
+        apiKeyData.bedrockAccountId &&
+        (!allowedTypes || allowedTypes.has('bedrock')) &&
+        (!excludeSet || !excludeSet.has(apiKeyData.bedrockAccountId))
+      ) {
         const boundBedrockAccountResult = await bedrockAccountService.getAccount(
           apiKeyData.bedrockAccountId
         )
@@ -438,8 +460,9 @@ class UnifiedClaudeScheduler {
 
       // CCR 账户不支持绑定（仅通过 ccr, 前缀进行 CCR 路由）
 
-      // 如果有会话哈希，检查是否有已映射的账户
-      if (sessionHash) {
+      // 如果有会话哈希，检查是否有已映射的账户（故障转移重试时跳过）
+      let spilledFromAccount = null
+      if (sessionHash && !bypassSticky) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
         if (mappedAccount) {
           // 当本次请求不是 CCR 前缀时，不允许使用指向 CCR 的粘性会话映射
@@ -447,8 +470,11 @@ class UnifiedClaudeScheduler {
             logger.info(
               `ℹ️ Skipping CCR sticky session mapping for non-CCR request; removing mapping for session ${sessionHash}`
             )
-            await this._deleteSessionMapping(sessionHash)
-          } else {
+            await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
+          } else if (
+            (!excludeSet || !excludeSet.has(mappedAccount.accountId)) &&
+            (!allowedTypes || allowedTypes.has(mappedAccount.accountType))
+          ) {
             // 验证映射的账户是否仍然可用
             const isAvailable = await this._isAccountAvailable(
               mappedAccount.accountId,
@@ -456,17 +482,31 @@ class UnifiedClaudeScheduler {
               effectiveModel
             )
             if (isAvailable) {
-              // 🚀 智能会话续期：剩余时间少于14天时自动续期到15天（续期正确的 unified 映射键）
-              await this._extendSessionMappingTTL(sessionHash)
-              logger.info(
-                `🎯 Using sticky session account: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`
-              )
-              return mappedAccount
+              const stickyMax = getStickyMaxInflight()
+              const stickyLoad =
+                mappedAccount.accountType === 'claude-official'
+                  ? loadTracker.getEffectiveLoad(mappedAccount.accountId)
+                  : 0
+              if (mappedAccount.accountType === 'claude-official' && stickyLoad >= stickyMax) {
+                // 粘性账号当前并发已达软上限：尝试仅本次请求溢出到更空闲账号，不删除原粘性映射
+                spilledFromAccount = { ...mappedAccount, stickyLoad }
+              } else {
+                // 先同步预占槽位，再异步续期 TTL，消除并发粘性请求竞态
+                if (mappedAccount.accountType === 'claude-official') {
+                  loadTracker.reserveSelection(mappedAccount.accountId)
+                }
+                // 🚀 智能会话续期：剩余时间少于14天时自动续期到15天（续期正确的 unified 映射键）
+                await this._extendSessionMappingTTL(sessionHash)
+                logger.info(
+                  `🎯 Using sticky session account: ${mappedAccount.accountId} (${mappedAccount.accountType}) | load=${stickyLoad + (mappedAccount.accountType === 'claude-official' ? 1 : 0)}/${stickyMax} for session ${sessionHash}`
+                )
+                return mappedAccount
+              }
             } else {
               logger.warn(
                 `⚠️ Mapped account ${mappedAccount.accountId} is no longer available, selecting new account`
               )
-              await this._deleteSessionMapping(sessionHash)
+              await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
             }
           }
         }
@@ -476,8 +516,40 @@ class UnifiedClaudeScheduler {
       const availableAccounts = await this._getAllAvailableAccounts(
         apiKeyData,
         effectiveModel,
-        false // 仅前缀才走 CCR：默认池不包含 CCR 账户
+        false, // 仅前缀才走 CCR：默认池不包含 CCR 账户
+        { excludeAccountIds: excludeSet, onlyAccountTypes: allowedTypes }
       )
+
+      // 如果是粘性溢出：仅当存在并发严格更低的替代账号时溢出，否则仍使用原粘性账号
+      if (spilledFromAccount) {
+        const currentStickyLoad = loadTracker.getEffectiveLoad(spilledFromAccount.accountId)
+        const spillCandidates = availableAccounts.filter(
+          (acc) =>
+            acc.accountId !== spilledFromAccount.accountId &&
+            loadTracker.getEffectiveLoad(acc.accountId) < currentStickyLoad
+        )
+        if (spillCandidates.length > 0) {
+          const spilledAccount = selectWeightedAccount(spillCandidates, {
+            requestedModelFamily,
+            randomFn: options.randomFn,
+            reserve: true
+          })
+          logger.info(
+            `🌊 Sticky account ${spilledFromAccount.accountId} saturated (load=${currentStickyLoad}/${getStickyMaxInflight()}), spilling request to ${spilledAccount.name} (${spilledAccount.accountId}) | ${formatRoutingStats(spilledAccount, { requestedModelFamily })} without overwriting sticky mapping`
+          )
+          return {
+            accountId: spilledAccount.accountId,
+            accountType: spilledAccount.accountType,
+            spilled: true
+          }
+        }
+        loadTracker.reserveSelection(spilledFromAccount.accountId)
+        await this._extendSessionMappingTTL(sessionHash)
+        return {
+          accountId: spilledFromAccount.accountId,
+          accountType: spilledFromAccount.accountType
+        }
+      }
 
       if (availableAccounts.length === 0) {
         // 提供更详细的错误信息
@@ -490,14 +562,15 @@ class UnifiedClaudeScheduler {
         }
       }
 
-      // 先按优先级，再用 5 小时/7 天用量把还有额度的账号排到前面
-      const sortedAccounts = sortClaudeAccounts(availableAccounts)
+      // 按紧迫度加权剩余额度 + 实时并发阻尼做全池加权调度，避免单账号惊群
+      const selectedAccount = selectWeightedAccount(availableAccounts, {
+        requestedModelFamily,
+        randomFn: options.randomFn,
+        reserve: true
+      })
 
-      // 选择第一个账户
-      const selectedAccount = sortedAccounts[0]
-
-      // 如果有会话哈希，建立新的映射
-      if (sessionHash) {
+      // 如果有会话哈希且允许持久化粘性，建立新的映射
+      if (sessionHash && persistSticky) {
         await this._setSessionMapping(
           sessionHash,
           selectedAccount.accountId,
@@ -509,7 +582,7 @@ class UnifiedClaudeScheduler {
       }
 
       logger.info(
-        `🎯 Selected account: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) with priority ${selectedAccount.priority} for API key ${apiKeyData.name}`
+        `🎯 Selected account: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) | pool=${availableAccounts.length} ${formatRoutingStats(selectedAccount, { requestedModelFamily })} for API key ${apiKeyData.name}`
       )
 
       return {
@@ -523,7 +596,14 @@ class UnifiedClaudeScheduler {
   }
 
   // 📋 获取所有可用账户（合并官方和Console）
-  async _getAllAvailableAccounts(apiKeyData, requestedModel = null, includeCcr = false) {
+  async _getAllAvailableAccounts(
+    apiKeyData,
+    requestedModel = null,
+    includeCcr = false,
+    options = {}
+  ) {
+    const excludeSet = toStringSet(options.excludeAccountIds)
+    const allowedTypes = toStringSet(options.onlyAccountTypes)
     const availableAccounts = []
     // 请求模型所属的限流家族（opus/sonnet/haiku/fable）
     const requestedModelFamily = getRateLimitModelFamily(requestedModel)
@@ -594,7 +674,11 @@ class UnifiedClaudeScheduler {
     }
 
     // 2. 检查Claude Console账户绑定
-    if (apiKeyData.claudeConsoleAccountId) {
+    if (
+      apiKeyData.claudeConsoleAccountId &&
+      (!allowedTypes || allowedTypes.has('claude-console')) &&
+      (!excludeSet || !excludeSet.has(apiKeyData.claudeConsoleAccountId))
+    ) {
       const boundConsoleAccount = await claudeConsoleAccountService.getAccount(
         apiKeyData.claudeConsoleAccountId
       )
@@ -650,7 +734,11 @@ class UnifiedClaudeScheduler {
     }
 
     // 3. 检查Bedrock账户绑定
-    if (apiKeyData.bedrockAccountId) {
+    if (
+      apiKeyData.bedrockAccountId &&
+      (!allowedTypes || allowedTypes.has('bedrock')) &&
+      (!excludeSet || !excludeSet.has(apiKeyData.bedrockAccountId))
+    ) {
       const boundBedrockAccountResult = await bedrockAccountService.getAccount(
         apiKeyData.bedrockAccountId
       )
@@ -686,62 +774,83 @@ class UnifiedClaudeScheduler {
     }
 
     // 获取官方Claude账户（共享池）
-    const claudeAccounts = await redis.getAllClaudeAccounts()
-    for (const account of claudeAccounts) {
-      if (
-        account.isActive === 'true' &&
-        account.status !== 'error' &&
-        account.status !== 'blocked' &&
-        account.status !== 'temp_error' &&
-        (account.accountType === 'shared' || !account.accountType) && // 兼容旧数据
-        isSchedulable(account.schedulable)
-      ) {
-        // 检查是否可调度
-
-        // 检查模型支持
-        if (!this._isModelSupportedByAccount(account, 'claude-official', requestedModel)) {
+    if (!allowedTypes || allowedTypes.has('claude-official')) {
+      const claudeAccounts = await redis.getAllClaudeAccounts()
+      for (const account of claudeAccounts) {
+        if (excludeSet && excludeSet.has(account.id)) {
           continue
         }
+        if (
+          account.isActive === 'true' &&
+          account.status !== 'error' &&
+          account.status !== 'blocked' &&
+          account.status !== 'temp_error' &&
+          (account.accountType === 'shared' || !account.accountType) && // 兼容旧数据
+          isSchedulable(account.schedulable)
+        ) {
+          // 检查是否可调度
 
-        // 检查是否临时不可用
-        const isTempUnavailable = await this.isAccountTemporarilyUnavailable(
-          account.id,
-          'claude-official'
-        )
-        if (isTempUnavailable) {
-          logger.debug(
-            `⏭️ Skipping Claude Official account ${account.name} - temporarily unavailable`
-          )
-          continue
-        }
+          // 检查模型支持
+          if (!this._isModelSupportedByAccount(account, 'claude-official', requestedModel)) {
+            continue
+          }
 
-        // 检查是否被限流
-        const isRateLimited = await claudeAccountService.isAccountRateLimited(account.id)
-        if (isRateLimited) {
-          continue
-        }
-
-        if (requestedModelFamily) {
-          const isModelRateLimited = await claudeAccountService.isAccountModelRateLimited(
+          // 检查是否临时不可用
+          const isTempUnavailable = await this.isAccountTemporarilyUnavailable(
             account.id,
-            requestedModelFamily
+            'claude-official'
           )
-          if (isModelRateLimited) {
-            logger.info(
-              `🚫 Skipping account ${account.name} (${account.id}) due to active ${requestedModelFamily} limit`
+          if (isTempUnavailable) {
+            logger.debug(
+              `⏭️ Skipping Claude Official account ${account.name} - temporarily unavailable`
             )
             continue
           }
-        }
 
-        availableAccounts.push({
-          ...account,
-          accountId: account.id,
-          accountType: 'claude-official',
-          priority: parseInt(account.priority) || 50, // 默认优先级50
-          lastUsedAt: account.lastUsedAt || '0'
-        })
+          // 检查是否被限流或过载
+          const isRateLimited = await claudeAccountService.isAccountRateLimited(account.id)
+          if (isRateLimited) {
+            continue
+          }
+
+          if (
+            typeof claudeAccountService.isAccountOverloaded === 'function' &&
+            (await claudeAccountService.isAccountOverloaded(account.id))
+          ) {
+            continue
+          }
+
+          if (requestedModelFamily) {
+            const isModelRateLimited = await claudeAccountService.isAccountModelRateLimited(
+              account.id,
+              requestedModelFamily
+            )
+            if (isModelRateLimited) {
+              logger.info(
+                `🚫 Skipping account ${account.name} (${account.id}) due to active ${requestedModelFamily} limit`
+              )
+              continue
+            }
+          }
+
+          availableAccounts.push({
+            ...account,
+            accountId: account.id,
+            accountType: 'claude-official',
+            priority: parseInt(account.priority) || 50, // 默认优先级50
+            lastUsedAt: account.lastUsedAt || '0'
+          })
+        }
       }
+    }
+
+    if (
+      allowedTypes &&
+      !allowedTypes.has('claude-console') &&
+      !allowedTypes.has('bedrock') &&
+      !allowedTypes.has('ccr')
+    ) {
+      return availableAccounts
     }
 
     // 获取Claude Console账户
@@ -1306,11 +1415,90 @@ class UnifiedClaudeScheduler {
     await client.del(`${this.SESSION_MAPPING_PREFIX}${sessionHash}`)
   }
 
+  // 🗑️ 原子 Lua 比较并删除会话映射，避免并发请求晚到错误误删已切走的健康粘性映射
+  async _deleteSessionMappingIfMatches(sessionHash, expectedAccountId = null) {
+    if (!sessionHash) {
+      return false
+    }
+    if (!expectedAccountId) {
+      await this._deleteSessionMapping(sessionHash)
+      return true
+    }
+    const client = redis.getClientSafe()
+    const key = `${this.SESSION_MAPPING_PREFIX}${sessionHash}`
+    if (typeof client.eval === 'function') {
+      const lua = `
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local ok, decoded = pcall(cjson.decode, raw)
+if ok and decoded and decoded.accountId == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  return 1
+end
+return 0
+`
+      const deleted = await client.eval(lua, 1, key, String(expectedAccountId))
+      return Number(deleted) === 1
+    }
+    const current = await this._getSessionMapping(sessionHash)
+    if (current && current.accountId === expectedAccountId) {
+      await this._deleteSessionMapping(sessionHash)
+      return true
+    }
+    return false
+  }
+
+  // 💾 公共方法：更新粘性会话映射（支持可选原子条件：仅在映射缺失或仍属于失败账号时写入，防止晚到重试覆盖更新的健康映射）
+  async setSessionMapping(sessionHash, accountId, accountType, expectedPreviousAccountId = null) {
+    if (!sessionHash || !accountId || !accountType) {
+      return
+    }
+    if (!expectedPreviousAccountId) {
+      await this._setSessionMapping(sessionHash, accountId, accountType)
+      return
+    }
+    const client = redis.getClientSafe()
+    const key = `${this.SESSION_MAPPING_PREFIX}${sessionHash}`
+    const mappingData = JSON.stringify({ accountId, accountType })
+    const appConfig = require('../../../config/config')
+    const ttlHours = appConfig.session?.stickyTtlHours || 1
+    const ttlSeconds = Math.max(1, Math.floor(ttlHours * 60 * 60))
+    if (typeof client.eval === 'function') {
+      const lua = `
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  redis.call('SETEX', KEYS[1], tonumber(ARGV[2]), ARGV[3])
+  return 1
+end
+local ok, decoded = pcall(cjson.decode, raw)
+if ok and decoded and decoded.accountId == ARGV[1] then
+  redis.call('SETEX', KEYS[1], tonumber(ARGV[2]), ARGV[3])
+  return 1
+end
+return 0
+`
+      await client.eval(
+        lua,
+        1,
+        key,
+        String(expectedPreviousAccountId),
+        String(ttlSeconds),
+        mappingData
+      )
+      return
+    }
+    const current = await this._getSessionMapping(sessionHash)
+    if (!current || current.accountId === expectedPreviousAccountId) {
+      await this._setSessionMapping(sessionHash, accountId, accountType)
+    }
+  }
+
   /**
-   * 🧹 公共方法：清理粘性会话映射（用于并发满额时的降级处理）
+   * 🧹 公共方法：清理粘性会话映射（用于并发满额或错误切换时的降级处理）
    * @param {string} sessionHash - 会话哈希值
+   * @param {string|null} expectedAccountId - 仅当仍绑定该账号时才删除（防止竞态误删）
    */
-  async clearSessionMapping(sessionHash) {
+  async clearSessionMapping(sessionHash, expectedAccountId = null) {
     // 防御空会话哈希
     if (!sessionHash || typeof sessionHash !== 'string') {
       logger.debug('⚠️ Skipping session mapping clear - invalid sessionHash')
@@ -1318,7 +1506,7 @@ class UnifiedClaudeScheduler {
     }
 
     try {
-      await this._deleteSessionMapping(sessionHash)
+      await this._deleteSessionMappingIfMatches(sessionHash, expectedAccountId)
       logger.info(
         `🧹 Cleared sticky session mapping for session: ${sessionHash.substring(0, 8)}...`
       )
@@ -1383,7 +1571,7 @@ class UnifiedClaudeScheduler {
     try {
       await upstreamErrorHelper.markTempUnavailable(accountId, accountType, statusCode, ttlSeconds)
       if (sessionHash) {
-        await this._deleteSessionMapping(sessionHash)
+        await this._deleteSessionMappingIfMatches(sessionHash, accountId)
       }
       return { success: true }
     } catch (error) {
@@ -1417,9 +1605,9 @@ class UnifiedClaudeScheduler {
         await ccrAccountService.markAccountRateLimited(accountId)
       }
 
-      // 删除会话映射
+      // 仅当会话仍指向当前限流账号时删除映射
       if (sessionHash) {
-        await this._deleteSessionMapping(sessionHash)
+        await this._deleteSessionMappingIfMatches(sessionHash, accountId)
       }
 
       return { success: true }
@@ -1477,9 +1665,9 @@ class UnifiedClaudeScheduler {
       if (accountType === 'claude-official') {
         await claudeAccountService.markAccountUnauthorized(accountId, sessionHash)
 
-        // 删除会话映射
+        // 仅当会话仍指向当前账号时删除映射
         if (sessionHash) {
-          await this._deleteSessionMapping(sessionHash)
+          await this._deleteSessionMappingIfMatches(sessionHash, accountId)
         }
 
         logger.warn(`🚫 Account ${accountId} marked as unauthorized due to consecutive 401 errors`)
@@ -1506,9 +1694,9 @@ class UnifiedClaudeScheduler {
       if (accountType === 'claude-official') {
         await claudeAccountService.markAccountBlocked(accountId, sessionHash)
 
-        // 删除会话映射
+        // 仅当会话仍指向当前账号时删除映射
         if (sessionHash) {
-          await this._deleteSessionMapping(sessionHash)
+          await this._deleteSessionMappingIfMatches(sessionHash, accountId)
         }
 
         logger.warn(`🚫 Account ${accountId} marked as blocked due to 403 error`)
@@ -1541,8 +1729,13 @@ class UnifiedClaudeScheduler {
     groupId,
     sessionHash = null,
     requestedModel = null,
-    allowCcr = false
+    allowCcr = false,
+    options = {}
   ) {
+    const excludeSet = toStringSet(options.excludeAccountIds)
+    const allowedTypes = toStringSet(options.onlyAccountTypes)
+    const bypassSticky = Boolean(options.bypassSticky)
+    const persistSticky = options.persistSticky !== false
     try {
       // 获取分组信息
       const group = await accountGroupService.getGroup(groupId)
@@ -1553,7 +1746,8 @@ class UnifiedClaudeScheduler {
       logger.info(`👥 Selecting account from group: ${group.name} (${group.platform})`)
 
       // 如果有会话哈希，检查是否有已映射的账户
-      if (sessionHash) {
+      let spilledFromAccount = null
+      if (sessionHash && !bypassSticky) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
         if (mappedAccount) {
           // 验证映射的账户是否属于这个分组
@@ -1561,25 +1755,43 @@ class UnifiedClaudeScheduler {
           if (memberIds.includes(mappedAccount.accountId)) {
             // 非 CCR 请求时不允许 CCR 粘性映射
             if (!allowCcr && mappedAccount.accountType === 'ccr') {
-              await this._deleteSessionMapping(sessionHash)
-            } else {
+              await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
+            } else if (
+              (!excludeSet || !excludeSet.has(mappedAccount.accountId)) &&
+              (!allowedTypes || allowedTypes.has(mappedAccount.accountType))
+            ) {
               const isAvailable = await this._isAccountAvailable(
                 mappedAccount.accountId,
                 mappedAccount.accountType,
                 requestedModel
               )
               if (isAvailable) {
-                // 🚀 智能会话续期：续期 unified 映射键
-                await this._extendSessionMappingTTL(sessionHash)
-                logger.info(
-                  `🎯 Using sticky session account from group: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`
-                )
-                return mappedAccount
+                const stickyMax = getStickyMaxInflight()
+                const stickyLoad =
+                  mappedAccount.accountType === 'claude-official'
+                    ? loadTracker.getEffectiveLoad(mappedAccount.accountId)
+                    : 0
+                if (mappedAccount.accountType === 'claude-official' && stickyLoad >= stickyMax) {
+                  spilledFromAccount = { ...mappedAccount, stickyLoad }
+                } else {
+                  if (mappedAccount.accountType === 'claude-official') {
+                    loadTracker.reserveSelection(mappedAccount.accountId)
+                  }
+                  // 🚀 智能会话续期：续期 unified 映射键
+                  await this._extendSessionMappingTTL(sessionHash)
+                  logger.info(
+                    `🎯 Using sticky session account from group: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`
+                  )
+                  return mappedAccount
+                }
+              } else {
+                await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
               }
             }
+          } else {
+            // 映射的账户不在分组中，删除映射
+            await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
           }
-          // 如果映射的账户不可用或不在分组中，删除映射
-          await this._deleteSessionMapping(sessionHash)
         }
       }
 
@@ -1595,6 +1807,9 @@ class UnifiedClaudeScheduler {
 
       // 获取所有成员账户的详细信息
       for (const memberId of memberIds) {
+        if (excludeSet && excludeSet.has(memberId)) {
+          continue
+        }
         let account = null
         let accountType = null
 
@@ -1630,6 +1845,10 @@ class UnifiedClaudeScheduler {
           continue
         }
 
+        if (allowedTypes && !allowedTypes.has(accountType)) {
+          continue
+        }
+
         // 检查账户是否可用
         const isActive =
           accountType === 'claude-official'
@@ -1638,7 +1857,9 @@ class UnifiedClaudeScheduler {
 
         const status =
           accountType === 'claude-official'
-            ? account.status !== 'error' && account.status !== 'blocked'
+            ? account.status !== 'error' &&
+              account.status !== 'blocked' &&
+              account.status !== 'temp_error'
             : accountType === 'ccr'
               ? account.status === 'active'
               : account.status === 'active'
@@ -1654,9 +1875,17 @@ class UnifiedClaudeScheduler {
             continue
           }
 
-          // 检查是否被限流
+          // 检查是否被限流或过载
           const isRateLimited = await this.isAccountRateLimited(account.id, accountType)
           if (isRateLimited) {
+            continue
+          }
+
+          if (
+            accountType === 'claude-official' &&
+            typeof claudeAccountService.isAccountOverloaded === 'function' &&
+            (await claudeAccountService.isAccountOverloaded(account.id))
+          ) {
             continue
           }
 
@@ -1694,18 +1923,49 @@ class UnifiedClaudeScheduler {
         }
       }
 
+      if (spilledFromAccount) {
+        const currentStickyLoad = loadTracker.getEffectiveLoad(spilledFromAccount.accountId)
+        const spillCandidates = availableAccounts.filter(
+          (acc) =>
+            acc.accountId !== spilledFromAccount.accountId &&
+            loadTracker.getEffectiveLoad(acc.accountId) < currentStickyLoad
+        )
+        if (spillCandidates.length > 0) {
+          const spilledAccount = selectWeightedAccount(spillCandidates, {
+            requestedModelFamily,
+            randomFn: options.randomFn,
+            reserve: true
+          })
+          logger.info(
+            `🌊 Group sticky account ${spilledFromAccount.accountId} saturated (load=${currentStickyLoad}), spilling request to ${spilledAccount.name} (${spilledAccount.accountId})`
+          )
+          return {
+            accountId: spilledAccount.accountId,
+            accountType: spilledAccount.accountType,
+            spilled: true
+          }
+        }
+        loadTracker.reserveSelection(spilledFromAccount.accountId)
+        await this._extendSessionMappingTTL(sessionHash)
+        return {
+          accountId: spilledFromAccount.accountId,
+          accountType: spilledFromAccount.accountType
+        }
+      }
+
       if (availableAccounts.length === 0) {
         throw new Error(`No available accounts in group ${group.name}`)
       }
 
-      // 分组内同样优先还有额度的账号
-      const sortedAccounts = sortClaudeAccounts(availableAccounts)
+      // 分组内同样按紧迫度加权剩余额度 + 实时并发阻尼选择
+      const selectedAccount = selectWeightedAccount(availableAccounts, {
+        requestedModelFamily,
+        randomFn: options.randomFn,
+        reserve: true
+      })
 
-      // 选择第一个账户
-      const selectedAccount = sortedAccounts[0]
-
-      // 如果有会话哈希，建立新的映射
-      if (sessionHash) {
+      // 如果有会话哈希且允许持久化粘性，建立新的映射
+      if (sessionHash && persistSticky) {
         await this._setSessionMapping(
           sessionHash,
           selectedAccount.accountId,

@@ -342,6 +342,7 @@ async function handleMessagesRequest(req, res) {
       const requestedModel = req.body.model
       let accountId
       let accountType
+      let spilled = false
       try {
         const selection = await unifiedClaudeScheduler.selectAccountForApiKey(
           req.apiKey,
@@ -350,6 +351,7 @@ async function handleMessagesRequest(req, res) {
           forcedAccount
         )
         ;({ accountId, accountType } = selection)
+        spilled = Boolean(selection.spilled)
       } catch (error) {
         // 处理会话绑定账户不可用的错误
         if (error.code === 'SESSION_BINDING_ACCOUNT_UNAVAILABLE') {
@@ -376,34 +378,6 @@ async function handleMessagesRequest(req, res) {
           return
         }
         throw error
-      }
-
-      // 🔗 在成功调度后建立会话绑定（仅 claude-official 类型）
-      // claude-official 只接受：1) 新会话 2) 已绑定的会话
-      if (
-        needSessionBinding &&
-        originalSessionIdForBinding &&
-        accountId &&
-        accountType === 'claude-official'
-      ) {
-        // 🆕 允许新 session ID 创建绑定（支持 Claude Code /clear 等场景）
-        // 信任客户端的 session ID 作为新会话的标识，不再检查请求内容
-        logger.info(
-          `🔗 Creating new session binding: sessionId=${originalSessionIdForBinding}, ` +
-            `messages.length=${req.body?.messages?.length}, tools.length=${req.body?.tools?.length || 0}, ` +
-            `accountId=${accountId}, accountType=${accountType}`
-        )
-
-        // 创建绑定
-        try {
-          await claudeRelayConfigService.setOriginalSessionBinding(
-            originalSessionIdForBinding,
-            accountId,
-            accountType
-          )
-        } catch (bindingError) {
-          logger.warn(`⚠️ Failed to create session binding:`, bindingError)
-        }
       }
 
       // 🔥 预热请求拦截检查（在转发之前）
@@ -555,6 +529,32 @@ async function handleMessagesRequest(req, res) {
                 '⚠️ Usage callback triggered but data is incomplete:',
                 JSON.stringify(usageData)
               )
+            }
+          },
+          null,
+          {
+            initialAccount: { accountId, accountType, spilled },
+            forcedAccount,
+            onAccountSelected: async (selectedId, selectedType) => {
+              if (
+                needSessionBinding &&
+                originalSessionIdForBinding &&
+                selectedId &&
+                selectedType === 'claude-official'
+              ) {
+                try {
+                  logger.info(
+                    `🔗 Creating new session binding on upstream 200: sessionId=${originalSessionIdForBinding}, accountId=${selectedId}`
+                  )
+                  await claudeRelayConfigService.setOriginalSessionBinding(
+                    originalSessionIdForBinding,
+                    selectedId,
+                    selectedType
+                  )
+                } catch (bindingError) {
+                  logger.warn(`⚠️ Failed to create session binding:`, bindingError)
+                }
+              }
             }
           }
         )
@@ -1053,6 +1053,7 @@ async function handleMessagesRequest(req, res) {
       const requestedModel = req.body.model
       let accountId
       let accountType
+      let spilledNonStream = false
       try {
         const selection = await unifiedClaudeScheduler.selectAccountForApiKey(
           req.apiKey,
@@ -1061,6 +1062,7 @@ async function handleMessagesRequest(req, res) {
           forcedAccountNonStream
         )
         ;({ accountId, accountType } = selection)
+        spilledNonStream = Boolean(selection.spilled)
       } catch (error) {
         if (error.code === 'SESSION_BINDING_ACCOUNT_UNAVAILABLE') {
           const errorMessage = await claudeRelayConfigService.getSessionBindingErrorMessage()
@@ -1081,34 +1083,6 @@ async function handleMessagesRequest(req, res) {
           })
         }
         throw error
-      }
-
-      // 🔗 在成功调度后建立会话绑定（非流式，仅 claude-official 类型）
-      // claude-official 只接受：1) 新会话 2) 已绑定的会话
-      if (
-        needSessionBindingNonStream &&
-        originalSessionIdForBindingNonStream &&
-        accountId &&
-        accountType === 'claude-official'
-      ) {
-        // 🆕 允许新 session ID 创建绑定（支持 Claude Code /clear 等场景）
-        // 信任客户端的 session ID 作为新会话的标识，不再检查请求内容
-        logger.info(
-          `🔗 Creating new session binding (non-stream): sessionId=${originalSessionIdForBindingNonStream}, ` +
-            `messages.length=${req.body?.messages?.length}, tools.length=${req.body?.tools?.length || 0}, ` +
-            `accountId=${accountId}, accountType=${accountType}`
-        )
-
-        // 创建绑定
-        try {
-          await claudeRelayConfigService.setOriginalSessionBinding(
-            originalSessionIdForBindingNonStream,
-            accountId,
-            accountType
-          )
-        } catch (bindingError) {
-          logger.warn(`⚠️ Failed to create session binding (non-stream):`, bindingError)
-        }
       }
 
       // 🔥 预热请求拦截检查（非流式，在转发之前）
@@ -1139,7 +1113,32 @@ async function handleMessagesRequest(req, res) {
           _apiKeyNonStream,
           req, // clientRequest 用于断开检测，保留但服务层已优化
           res,
-          _headersNonStream
+          _headersNonStream,
+          {
+            initialAccount: { accountId, accountType, spilled: spilledNonStream },
+            forcedAccount: forcedAccountNonStream,
+            onAccountSelected: async (selectedId, selectedType) => {
+              if (
+                needSessionBindingNonStream &&
+                originalSessionIdForBindingNonStream &&
+                selectedId &&
+                selectedType === 'claude-official'
+              ) {
+                try {
+                  logger.info(
+                    `🔗 Creating new session binding (non-stream) on upstream 200: sessionId=${originalSessionIdForBindingNonStream}, accountId=${selectedId}`
+                  )
+                  await claudeRelayConfigService.setOriginalSessionBinding(
+                    originalSessionIdForBindingNonStream,
+                    selectedId,
+                    selectedType
+                  )
+                } catch (bindingError) {
+                  logger.warn(`⚠️ Failed to create session binding (non-stream):`, bindingError)
+                }
+              }
+            }
+          }
         )
       } else if (accountType === 'claude-console') {
         // Claude Console账号使用Console转发服务
@@ -1731,15 +1730,18 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
 
   const sessionHash = sessionHelper.generateSessionHash(req.body)
   const requestedModel = req.body.model
+  const forcedAccountCountTokens = sessionValidation.binding || null
   const maxAttempts = 2
   let attempt = 0
 
   const processRequest = async () => {
-    const { accountId, accountType } = await unifiedClaudeScheduler.selectAccountForApiKey(
+    const selection = await unifiedClaudeScheduler.selectAccountForApiKey(
       req.apiKey,
       sessionHash,
-      requestedModel
+      requestedModel,
+      forcedAccountCountTokens
     )
+    const { accountId, accountType } = selection
 
     if (accountType === 'ccr') {
       throw Object.assign(new Error('Token counting is not supported for CCR accounts'), {
@@ -1778,7 +1780,9 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
 
     const relayOptions = {
       skipUsageRecord: true,
-      customPath: '/v1/messages/count_tokens'
+      customPath: '/v1/messages/count_tokens',
+      initialAccount: { accountId, accountType, spilled: Boolean(selection.spilled) },
+      forcedAccount: forcedAccountCountTokens
     }
 
     const response =

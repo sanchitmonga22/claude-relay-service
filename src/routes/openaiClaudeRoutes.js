@@ -233,7 +233,9 @@ async function handleChatCompletion(req, res, apiKeyData) {
       accountSelection = await unifiedClaudeScheduler.selectAccountForApiKey(
         apiKeyData,
         sessionHash,
-        claudeRequest.model
+        claudeRequest.model,
+        null,
+        { onlyAccountTypes: ['claude-official', 'claude-console'] }
       )
     } catch (error) {
       if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
@@ -305,7 +307,7 @@ async function handleChatCompletion(req, res, apiKeyData) {
               apiKeyData.id,
               usageWithRequestMeta, // 传递 usage + 请求模式元信息（beta/speed）
               model,
-              accountId,
+              usage.accountId || accountId,
               accountType,
               createRequestDetailMeta(req, {
                 requestBody: req.body,
@@ -376,7 +378,12 @@ async function handleChatCompletion(req, res, apiKeyData) {
           streamTransformer,
           {
             betaHeader:
-              'oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14'
+              'oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14',
+            initialAccount: {
+              accountId,
+              accountType,
+              spilled: Boolean(accountSelection.spilled)
+            }
           }
         )
       }
@@ -404,7 +411,14 @@ async function handleChatCompletion(req, res, apiKeyData) {
           req,
           res,
           claudeCodeHeaders,
-          { betaHeader: 'oauth-2025-04-20' }
+          {
+            betaHeader: 'oauth-2025-04-20',
+            initialAccount: {
+              accountId,
+              accountType,
+              spilled: Boolean(accountSelection.spilled)
+            }
+          }
         )
       }
 
@@ -463,7 +477,7 @@ async function handleChatCompletion(req, res, apiKeyData) {
             apiKeyData.id,
             usageWithRequestMeta, // 传递 usage + 请求模式元信息（beta/speed）
             claudeRequest.model,
-            accountId,
+            claudeResponse.accountId || accountId,
             accountType,
             createRequestDetailMeta(req, {
               requestBody: req.body,

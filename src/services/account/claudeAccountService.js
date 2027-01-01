@@ -2269,16 +2269,25 @@ class ClaudeAccountService {
     for (const account of accounts) {
       const scopes = account.scopes && account.scopes.trim() ? account.scopes.split(' ') : []
       const isOAuth = scopes.includes('user:profile') && scopes.includes('user:inference')
-      if (!isOAuth || account.isActive !== 'true' || account.status !== 'active' || !account.accessToken) {
+      if (
+        !isOAuth ||
+        account.isActive !== 'true' ||
+        account.status !== 'active' ||
+        !account.accessToken
+      ) {
         continue
       }
       try {
         const usageData = await this.fetchOAuthUsage(account.id)
-        if (!usageData) continue
+        if (!usageData) {
+          continue
+        }
         await this.updateClaudeUsageSnapshot(account.id, usageData)
         refreshed += 1
       } catch (error) {
-        logger.warn(`⚠️ Failed to refresh usage snapshot for account ${account.id}: ${error.message}`)
+        logger.warn(
+          `⚠️ Failed to refresh usage snapshot for account ${account.id}: ${error.message}`
+        )
       }
     }
     if (refreshed > 0) {
@@ -2351,14 +2360,31 @@ class ClaudeAccountService {
       const reconciled = reconcileModelFamilyLocks(accountData, scopedModels)
       const windowLock = reconcileAccountWindowLock(usageData)
       const fieldsToDelete = [...reconciled.fieldsToDelete]
-      if (windowLock) {
-        for (const field of windowLock.fieldsToDelete) {
-          if (accountData[field] !== undefined && accountData[field] !== null && accountData[field] !== '') {
+      if (!usageData.five_hour && usageData.seven_day) {
+        for (const field of ['claudeFiveHourUtilization', 'claudeFiveHourResetsAt']) {
+          if (
+            accountData[field] !== undefined &&
+            accountData[field] !== null &&
+            accountData[field] !== ''
+          ) {
             fieldsToDelete.push(field)
           }
         }
       }
-      for (const field of fieldsToDelete) delete accountData[field]
+      if (windowLock) {
+        for (const field of windowLock.fieldsToDelete) {
+          if (
+            accountData[field] !== undefined &&
+            accountData[field] !== null &&
+            accountData[field] !== ''
+          ) {
+            fieldsToDelete.push(field)
+          }
+        }
+      }
+      for (const field of fieldsToDelete) {
+        delete accountData[field]
+      }
       Object.assign(accountData, updates, reconciled.updates, windowLock ? windowLock.updates : {})
       await redis.setClaudeAccount(accountId, accountData)
       if (fieldsToDelete.length > 0) {
@@ -3224,7 +3250,8 @@ class ClaudeAccountService {
       }
 
       // 获取配置的过载处理时间（分钟）
-      const overloadMinutes = config.overloadHandling?.enabled || 0
+      const overloadMinutes =
+        config.claude?.overloadHandling?.enabled ?? config.overloadHandling?.enabled ?? 0
 
       if (overloadMinutes === 0) {
         logger.info('⏭️ 529 error handling is disabled')
@@ -3249,14 +3276,20 @@ class ClaudeAccountService {
         `🚫 Account ${accountData.name} (${accountId}) marked as overloaded for ${overloadMinutes} minutes`
       )
 
-      // 在账号上记录最后一次529错误
+      // 仅更新过载元数据字段，避免全量写回哈希覆盖并发刷新的 OAuth token
       const updates = {
         lastOverloadAt: new Date().toISOString(),
         errorMessage: `529错误 - 过载${overloadMinutes}分钟`
       }
 
-      const updatedAccountData = { ...accountData, ...updates }
-      await redis.setClaudeAccount(accountId, updatedAccountData)
+      const client = redis.getClientSafe ? redis.getClientSafe() : redis.client
+      if (client && typeof client.hset === 'function') {
+        await client.hset(`claude:account:${accountId}`, updates)
+      } else {
+        logger.warn(
+          `⚠️ Redis client hset unavailable; skipping overload metadata hash update for ${accountId} to avoid full-hash race`
+        )
+      }
 
       return { success: true, accountName: accountData.name, duration: overloadMinutes }
     } catch (error) {
@@ -3270,7 +3303,8 @@ class ClaudeAccountService {
   async isAccountOverloaded(accountId) {
     try {
       // 如果529处理未启用，直接返回false
-      const overloadMinutes = config.overloadHandling?.enabled || 0
+      const overloadMinutes =
+        config.claude?.overloadHandling?.enabled ?? config.overloadHandling?.enabled ?? 0
       if (overloadMinutes === 0) {
         return false
       }
@@ -3291,8 +3325,8 @@ class ClaudeAccountService {
     }
   }
 
-  // 🔄 移除账号的过载状态
-  async removeAccountOverload(accountId) {
+  // 🔄 移除账号的过载状态（仅用字段级 HDEL，避免全量写回覆盖并发刷新的 OAuth token）
+  async removeAccountOverload(accountId, requestStartedAtMs = null) {
     try {
       const accountData = await redis.getClaudeAccount(accountId)
       if (!accountData) {
@@ -3300,16 +3334,34 @@ class ClaudeAccountService {
       }
 
       const overloadKey = `account:overload:${accountId}`
+      if (Number.isFinite(requestStartedAtMs)) {
+        const existingRaw = await redis.get(overloadKey)
+        if (existingRaw) {
+          try {
+            const parsed = JSON.parse(existingRaw)
+            const markedAtMs = Date.parse(parsed.markedAt || '')
+            if (Number.isFinite(markedAtMs) && markedAtMs > requestStartedAtMs) {
+              logger.debug(
+                `⏭️ Skipping overload clear for ${accountId}: newer overload marked after request started`
+              )
+              return
+            }
+          } catch {
+            // proceed with cleanup if overload metadata is unparseable
+          }
+        }
+      }
+
       await redis.del(overloadKey)
 
       logger.info(`✅ Account ${accountData.name} (${accountId}) overload status removed`)
 
-      // 清理账号上的错误信息
+      // 字段级清理错误信息，严禁使用全量 setClaudeAccount
       if (accountData.errorMessage && accountData.errorMessage.includes('529错误')) {
-        const updatedAccountData = { ...accountData }
-        delete updatedAccountData.errorMessage
-        delete updatedAccountData.lastOverloadAt
-        await redis.setClaudeAccount(accountId, updatedAccountData)
+        const client = redis.getClientSafe ? redis.getClientSafe() : redis.client
+        if (client && typeof client.hdel === 'function') {
+          await client.hdel(`claude:account:${accountId}`, 'errorMessage', 'lastOverloadAt')
+        }
       }
     } catch (error) {
       logger.error(`❌ Failed to remove overload status for account: ${accountId}`, error)
