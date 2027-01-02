@@ -207,8 +207,9 @@ class UnifiedClaudeScheduler {
     const allowedTypes = toStringSet(options.onlyAccountTypes)
     const bypassSticky = Boolean(options.bypassSticky)
     const persistSticky = options.persistSticky !== false
-    // count_tokens rejects Bedrock (and CCR, which the shared pool never includes): it never takes
-    // Bedrock from a sticky mapping or the shared pool while another account is available.
+    // count_tokens rejects Bedrock (and CCR, which the shared pool never includes) and gets a 0
+    // fallback from a console account without that endpoint: it never takes such an account from a
+    // Bedrock sticky mapping or the shared pool while an account that can count is available.
     const forCountTokens = Boolean(options.countTokens)
     try {
       // 🔒 如果有强制绑定的账户（全局会话绑定），仅 claude-official 类型受影响
@@ -471,8 +472,8 @@ class UnifiedClaudeScheduler {
       // only if the session still points at that seat, so concurrent turns never see it missing and a
       // newer rebind is never overwritten.
       let rebindFromAccountId = null
-      // count_tokens had to pass over Bedrock: pick for this request only and leave the session mapping
-      // to the messages turns.
+      // count_tokens had to pass over an account that cannot count: pick for this request only and
+      // leave the session mapping to the messages turns.
       let keepStickyMapping = false
       const poolOptions = { excludeAccountIds: excludeSet, onlyAccountTypes: allowedTypes }
       if (sessionHash && !bypassSticky) {
@@ -558,16 +559,20 @@ class UnifiedClaudeScheduler {
           false, // 仅前缀才走 CCR：默认池不包含 CCR 账户
           poolOptions
         ))
-      if (forCountTokens && availableAccounts.some((acc) => acc.accountType === 'bedrock')) {
-        // Bedrock can only win through the scorer's deterministic priority path, so a fixed draw shows
-        // whether it would. Only then is it left out; a Bedrock-only pool keeps it (501 as before).
+      const cannotCount = forCountTokens
+        ? await this._getCountTokensUnsupportedIds(availableAccounts)
+        : new Set()
+      if (cannotCount.size > 0) {
+        // Non-OAuth accounts only win through the scorer's deterministic priority path, so a fixed draw
+        // shows whether one that cannot count would. Only then are they left out; a pool with nothing
+        // else keeps them (501 or the 0 fallback, as before).
         const wouldPick = selectWeightedAccount(availableAccounts, {
           requestedModelFamily,
           randomFn: () => 0,
           reserve: false
         })
-        const countable = availableAccounts.filter((acc) => acc.accountType !== 'bedrock')
-        if (wouldPick && wouldPick.accountType === 'bedrock' && countable.length > 0) {
+        const countable = availableAccounts.filter((acc) => !cannotCount.has(acc.accountId))
+        if (wouldPick && cannotCount.has(wouldPick.accountId) && countable.length > 0) {
           availableAccounts = countable
           keepStickyMapping = true
         }
@@ -580,7 +585,7 @@ class UnifiedClaudeScheduler {
           (acc) =>
             acc.accountId !== spilledFromAccount.accountId &&
             loadTracker.getEffectiveLoad(acc.accountId) < currentStickyLoad &&
-            !(forCountTokens && acc.accountType === 'bedrock')
+            !cannotCount.has(acc.accountId)
         )
         if (spillCandidates.length > 0) {
           const spilledAccount = selectWeightedAccount(spillCandidates, {
@@ -639,9 +644,7 @@ class UnifiedClaudeScheduler {
             const winner = await this._followConcurrentRebind(
               sessionHash,
               selectedAccount,
-              forCountTokens
-                ? availableAccounts.filter((acc) => acc.accountType !== 'bedrock')
-                : availableAccounts,
+              availableAccounts.filter((acc) => !cannotCount.has(acc.accountId)),
               selectionNowMs,
               effectiveModel
             )
@@ -1255,6 +1258,30 @@ class UnifiedClaudeScheduler {
     }
 
     return availableAccounts
+  }
+
+  // count_tokens only: accounts in the pool that cannot answer it (Bedrock returns 501, a console
+  // account marked countTokensUnavailable returns the 0 fallback). A failed check counts as able.
+  async _getCountTokensUnsupportedIds(pool) {
+    const ids = new Set()
+    await Promise.all(
+      pool.map(async (acc) => {
+        if (acc.accountType === 'bedrock') {
+          ids.add(acc.accountId)
+        } else if (acc.accountType === 'claude-console') {
+          try {
+            if (await claudeConsoleAccountService.isCountTokensUnavailable(acc.accountId)) {
+              ids.add(acc.accountId)
+            }
+          } catch (error) {
+            logger.warn(
+              `⚠️ Could not check count_tokens support for ${acc.accountId}: ${error.message}`
+            )
+          }
+        }
+      })
+    )
+    return ids
   }
 
   // Sticky seat that is schedulable but not 'active' (created, unauthorized, warning...): re-pick only

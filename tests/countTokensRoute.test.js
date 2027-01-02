@@ -98,6 +98,28 @@ describe('count_tokens route', () => {
     expect(res.statusCode).toBe(503)
   })
 
+  test('a concurrency error raised by selection itself does not clear the session mapping', async () => {
+    unifiedClaudeScheduler.clearSessionMapping.mockClear()
+    unifiedClaudeScheduler.selectAccountForApiKey.mockReset()
+    const concurrencyFull = Object.assign(new Error('full'), {
+      code: 'CONSOLE_ACCOUNT_CONCURRENCY_FULL'
+    })
+    unifiedClaudeScheduler.selectAccountForApiKey
+      .mockRejectedValueOnce(concurrencyFull)
+      .mockRejectedValueOnce(concurrencyFull)
+    const req = {
+      apiKey: { id: 'key-1', name: 'key-1', permissions: 'all' },
+      body: { model: 'claude-opus-5-6', messages: [{ role: 'user', content: 'hi' }] },
+      headers: {}
+    }
+    const res = createResponse()
+    await countTokensHandler()(req, res)
+
+    expect(unifiedClaudeScheduler.selectAccountForApiKey).toHaveBeenCalledTimes(2)
+    expect(unifiedClaudeScheduler.clearSessionMapping).not.toHaveBeenCalled()
+    expect(res.statusCode).toBe(503)
+  })
+
   test('passes a pick the scheduler left unmapped to the relay as spilled, so failover does not map it', async () => {
     const claudeRelayService = require('../src/services/relay/claudeRelayService')
     unifiedClaudeScheduler.selectAccountForApiKey.mockResolvedValueOnce({

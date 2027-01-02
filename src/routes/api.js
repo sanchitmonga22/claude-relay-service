@@ -1874,7 +1874,12 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
         )
         if (attempt < maxAttempts - 1) {
           try {
-            await unifiedClaudeScheduler.clearSessionMapping(sessionHash, countTokensAccountId)
+            // Clear only a mapping that points at the console account that was full. When selection
+            // itself failed, any unusable mapping is already gone, and one it passed over (Bedrock,
+            // kept for the messages turns) must stay.
+            if (countTokensAccountId) {
+              await unifiedClaudeScheduler.clearSessionMapping(sessionHash, countTokensAccountId)
+            }
           } catch (clearError) {
             logger.error('❌ Failed to clear session mapping for count_tokens retry:', clearError)
             if (!res.headersSent) {

@@ -56,7 +56,8 @@ jest.mock('../src/services/account/claudeConsoleAccountService', () => ({
   isAccountQuotaExceeded: jest.fn(async () => false),
   isSubscriptionExpired: jest.fn(() => false),
   checkQuotaUsage: jest.fn(async () => {}),
-  isAccountRateLimited: jest.fn(async () => false)
+  isAccountRateLimited: jest.fn(async () => false),
+  isCountTokensUnavailable: jest.fn(async () => false)
 }))
 jest.mock('../src/services/account/bedrockAccountService', () => ({
   getAllAccounts: jest.fn(async () => ({ success: true, data: [] }))
@@ -748,6 +749,54 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
         )
       } finally {
         bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
+      }
+    })
+
+    test('count_tokens passing over Bedrock does not land on a console account that cannot count', async () => {
+      const bedrockAccountService = require('../src/services/account/bedrockAccountService')
+      const claudeConsoleAccountService = require('../src/services/account/claudeConsoleAccountService')
+      const created = {
+        ...makeOfficialAccount('acct-created', 0, 12),
+        status: 'created',
+        priority: '1'
+      }
+      const active = makeOfficialAccount('acct-active', 40, 48)
+      redis.getAllClaudeAccounts.mockResolvedValue([created, active])
+      bedrockAccountService.getAllAccounts.mockResolvedValue({
+        success: true,
+        data: [{ ...bedrockAt10().data[0], id: 'bedrock-5', name: 'bedrock-5', priority: 5 }]
+      })
+      claudeConsoleAccountService.getAllAccounts.mockResolvedValueOnce([
+        {
+          id: 'console-no-count',
+          name: 'console-no-count',
+          isActive: true,
+          status: 'active',
+          accountType: 'shared',
+          schedulable: true,
+          priority: 10,
+          maxConcurrentTasks: 0
+        }
+      ])
+      claudeConsoleAccountService.isCountTokensUnavailable.mockImplementation(
+        async (id) => id === 'console-no-count'
+      )
+      try {
+        const counted = await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          null,
+          'claude-opus-5-6',
+          null,
+          { countTokens: true }
+        )
+        expect(counted).toEqual({
+          accountId: 'acct-active',
+          accountType: 'claude-official',
+          spilled: true
+        })
+      } finally {
+        bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
+        claudeConsoleAccountService.isCountTokensUnavailable.mockResolvedValue(false)
       }
     })
 
