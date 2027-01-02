@@ -11,6 +11,24 @@ const mockRedisSetex = jest.fn(async (key, _ttl, val) => {
 })
 const mockRedisTtl = jest.fn(async () => 15 * 24 * 3600)
 const mockRedisExpire = jest.fn(async () => 1)
+// Opt-in per test: mirrors the two conditional Lua scripts in unifiedClaudeScheduler (atomic like real Redis EVAL).
+let mockEvalEnabled = false
+const mockRedisEval = jest.fn(async (script, _numKeys, key, expectedId, ttl, value) => {
+  const raw = mockRedisStore.get(key)
+  const currentId = raw ? JSON.parse(raw).accountId : null
+  if (script.includes('SETEX')) {
+    if (!raw || currentId === expectedId) {
+      mockRedisStore.set(key, value)
+      return 1
+    }
+    return 0
+  }
+  if (raw && currentId === expectedId) {
+    mockRedisStore.delete(key)
+    return 1
+  }
+  return 0
+})
 
 jest.mock('../config/config', () => mockConfig)
 jest.mock('../src/services/account/claudeAccountService', () => ({
@@ -55,7 +73,8 @@ jest.mock('../src/models/redis', () => ({
     setex: mockRedisSetex,
     del: mockRedisDel,
     ttl: mockRedisTtl,
-    expire: mockRedisExpire
+    expire: mockRedisExpire,
+    ...(mockEvalEnabled ? { eval: mockRedisEval } : {})
   }),
   getSessionAccountMapping: jest.fn(async () => null),
   deleteSessionAccountMapping: jest.fn(async () => {})
@@ -98,6 +117,7 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
   beforeEach(() => {
     jest.clearAllMocks()
     mockRedisStore.clear()
+    mockEvalEnabled = false
     loadTracker.reset()
     delete process.env.CLAUDE_STICKY_MAX_INFLIGHT
     claudeAccountService.isAccountRateLimited.mockResolvedValue(false)
@@ -240,7 +260,7 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
     r3()
   })
 
-  test('sticky session on a created seat re-picks an active seat, deletes the old mapping, then sticks', async () => {
+  test('sticky session on a created seat re-picks an active seat, replaces the old mapping, then sticks', async () => {
     const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
     const active = makeOfficialAccount('acct-active', 50, 100)
     redis.getAllClaudeAccounts.mockResolvedValue([created, active])
@@ -248,6 +268,7 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
       id === 'acct-created' ? created : id === 'acct-active' ? active : null
     )
 
+    mockEvalEnabled = true
     await scheduler.setSessionMapping('sess-created', 'acct-created', 'claude-official')
     mockRedisDel.mockClear()
 
@@ -260,7 +281,16 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
     )
 
     expect(picked).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
-    expect(mockRedisDel).toHaveBeenCalledTimes(1)
+    // The created-seat mapping is replaced in one conditional write, never left missing.
+    expect(mockRedisDel).not.toHaveBeenCalled()
+    expect(mockRedisEval).toHaveBeenCalledWith(
+      expect.stringContaining('SETEX'),
+      1,
+      expect.stringContaining('sess-created'),
+      'acct-created',
+      expect.any(String),
+      expect.stringContaining('acct-active')
+    )
     expect((await scheduler._getSessionMapping('sess-created')).accountId).toBe('acct-active')
     expect(loadTracker.getEffectiveLoad('acct-created')).toBe(0)
 
@@ -275,6 +305,66 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
     )
     expect(next).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
     expect(mockRedisDel).not.toHaveBeenCalled()
+  })
+
+  test('a turn arriving mid-rebind cannot overwrite the rebind that landed first', async () => {
+    const logger = require('../src/utils/logger')
+    const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
+    const activeA = makeOfficialAccount('acct-a', 50, 100)
+    const activeB = makeOfficialAccount('acct-b', 50, 100)
+    const byId = { 'acct-created': created, 'acct-a': activeA, 'acct-b': activeB }
+    redis.getClaudeAccount.mockImplementation(async (id) => byId[id] || null)
+
+    // Turn Y's pool scan waits until turn X has written its new mapping.
+    let openGate
+    const gate = new Promise((resolve) => {
+      openGate = resolve
+    })
+    let scans = 0
+    redis.getAllClaudeAccounts.mockImplementation(async () => {
+      scans++
+      if (scans > 1) {
+        await gate
+      }
+      return [created, activeA, activeB]
+    })
+    const defaultEval = mockRedisEval.getMockImplementation()
+    mockRedisEval.mockImplementation(async (...args) => {
+      const result = await defaultEval(...args)
+      if (args[0].includes('SETEX')) {
+        openGate()
+      }
+      return result
+    })
+
+    mockEvalEnabled = true
+    await scheduler.setSessionMapping('sess-mid-rebind', 'acct-created', 'claude-official')
+
+    const turn = (r) =>
+      scheduler.selectAccountForApiKey(apiKeyData, 'sess-mid-rebind', 'claude-opus-5-6', null, {
+        onlyAccountTypes: ['claude-official'],
+        randomFn: () => r
+      })
+    // Start turn Y right after turn X decides to leave the created seat.
+    let turnY = null
+    logger.warn.mockImplementation((msg) => {
+      if (!turnY && String(msg).includes('re-picking')) {
+        turnY = Promise.resolve().then(() => turn(0.01))
+      }
+    })
+
+    try {
+      const pickX = await turn(0.01)
+      const pickY = await turnY
+      // X's rebind landed first; Y follows it instead of overwriting it.
+      expect(pickX.accountId).toBe('acct-a')
+      expect(pickY.accountId).toBe('acct-a')
+      expect((await scheduler._getSessionMapping('sess-mid-rebind')).accountId).toBe('acct-a')
+    } finally {
+      logger.warn.mockImplementation(() => {})
+      mockRedisEval.mockImplementation(defaultEval)
+      openGate()
+    }
   })
 
   test('sticky session on a created seat stays put when no active OAuth seat exists', async () => {

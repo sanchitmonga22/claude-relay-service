@@ -464,8 +464,9 @@ class UnifiedClaudeScheduler {
       let spilledFromAccount = null
       // Pool already fetched while checking a non-active sticky seat; reused below instead of rescanning.
       let prefetchedAccounts = null
-      // Set when the session left a non-active seat; the new mapping is then written only if the
-      // session still points at that seat, so a concurrent rebind is not overwritten.
+      // Set when the session leaves a non-active seat. The old mapping is kept and replaced atomically
+      // only if the session still points at that seat, so concurrent turns never see it missing and a
+      // newer rebind is never overwritten.
       let rebindFromAccountId = null
       const poolOptions = { excludeAccountIds: excludeSet, onlyAccountTypes: allowedTypes }
       if (sessionHash && !bypassSticky) {
@@ -503,7 +504,9 @@ class UnifiedClaudeScheduler {
                 `⚠️ Sticky account ${mappedAccount.accountId} is not active while active OAuth seats exist, re-picking for session ${sessionHash}`
               )
               rebindFromAccountId = mappedAccount.accountId
-              await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
+              if (!persistSticky) {
+                await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
+              }
             } else if (isAvailable) {
               const stickyMax = getStickyMaxInflight()
               const stickyLoad =
