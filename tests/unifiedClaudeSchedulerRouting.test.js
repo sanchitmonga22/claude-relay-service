@@ -321,6 +321,95 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
     expect(redis.getAllClaudeAccounts).not.toHaveBeenCalled()
   })
 
+  test('a stale rebind from a created seat does not overwrite a newer mapping', async () => {
+    const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
+    const activeB = makeOfficialAccount('acct-b', 10, 48)
+    redis.getAllClaudeAccounts.mockResolvedValue([created, activeB])
+    redis.getClaudeAccount.mockImplementation(async (id) =>
+      id === 'acct-created' ? created : id === 'acct-b' ? activeB : null
+    )
+
+    // Another request already rebound this session to acct-a; this one read the old mapping.
+    await scheduler.setSessionMapping('sess-stale', 'acct-a', 'claude-official')
+    const spy = jest
+      .spyOn(scheduler, '_getSessionMapping')
+      .mockResolvedValueOnce({ accountId: 'acct-created', accountType: 'claude-official' })
+
+    try {
+      const picked = await scheduler.selectAccountForApiKey(
+        apiKeyData,
+        'sess-stale',
+        'claude-opus-5-6',
+        null,
+        { onlyAccountTypes: ['claude-official'] }
+      )
+      expect(picked).toEqual({ accountId: 'acct-b', accountType: 'claude-official' })
+    } finally {
+      spy.mockRestore()
+    }
+    expect((await scheduler._getSessionMapping('sess-stale')).accountId).toBe('acct-a')
+  })
+
+  test('a failed status read while checking a sticky seat keeps the sticky seat', async () => {
+    const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
+    const active = makeOfficialAccount('acct-active', 50, 100)
+    redis.getAllClaudeAccounts.mockResolvedValue([created, active])
+    let createdReads = 0
+    redis.getClaudeAccount.mockImplementation(async (id) => {
+      if (id === 'acct-created') {
+        createdReads++
+        if (createdReads === 2) {
+          throw new Error('redis blip')
+        }
+        return created
+      }
+      return id === 'acct-active' ? active : null
+    })
+
+    await scheduler.setSessionMapping('sess-blip', 'acct-created', 'claude-official')
+    const picked = await scheduler.selectAccountForApiKey(
+      apiKeyData,
+      'sess-blip',
+      'claude-opus-5-6',
+      null,
+      { onlyAccountTypes: ['claude-official'] }
+    )
+    expect(picked).toEqual({ accountId: 'acct-created', accountType: 'claude-official' })
+  })
+
+  test('Bedrock is not picked when onlyAccountTypes leaves it out', async () => {
+    const bedrockAccountService = require('../src/services/account/bedrockAccountService')
+    const created = {
+      ...makeOfficialAccount('acct-created', 0, 12),
+      status: 'created',
+      priority: '1'
+    }
+    const active = makeOfficialAccount('acct-active', 40, 48)
+    redis.getAllClaudeAccounts.mockResolvedValue([created, active])
+    bedrockAccountService.getAllAccounts.mockResolvedValueOnce({
+      success: true,
+      data: [
+        {
+          id: 'bedrock-10',
+          name: 'bedrock-10',
+          isActive: true,
+          accountType: 'shared',
+          schedulable: true,
+          priority: 10
+        }
+      ]
+    })
+
+    const picked = await scheduler.selectAccountForApiKey(
+      apiKeyData,
+      null,
+      'claude-opus-5-6',
+      null,
+      { onlyAccountTypes: ['claude-official', 'claude-console'] }
+    )
+    expect(picked).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+  })
+
   test('an excluded higher-priority console account does not win the shared pool', async () => {
     const claudeConsoleAccountService = require('../src/services/account/claudeConsoleAccountService')
     const acctA = makeOfficialAccount('acct-a', 40, 48)

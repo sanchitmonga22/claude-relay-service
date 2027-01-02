@@ -464,6 +464,9 @@ class UnifiedClaudeScheduler {
       let spilledFromAccount = null
       // Pool already fetched while checking a non-active sticky seat; reused below instead of rescanning.
       let prefetchedAccounts = null
+      // Set when the session left a non-active seat; the new mapping is then written only if the
+      // session still points at that seat, so a concurrent rebind is not overwritten.
+      let rebindFromAccountId = null
       const poolOptions = { excludeAccountIds: excludeSet, onlyAccountTypes: allowedTypes }
       if (sessionHash && !bypassSticky) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
@@ -499,6 +502,7 @@ class UnifiedClaudeScheduler {
               logger.warn(
                 `⚠️ Sticky account ${mappedAccount.accountId} is not active while active OAuth seats exist, re-picking for session ${sessionHash}`
               )
+              rebindFromAccountId = mappedAccount.accountId
               await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
             } else if (isAvailable) {
               const stickyMax = getStickyMaxInflight()
@@ -592,11 +596,20 @@ class UnifiedClaudeScheduler {
 
       // 如果有会话哈希且允许持久化粘性，建立新的映射
       if (sessionHash && persistSticky) {
-        await this._setSessionMapping(
-          sessionHash,
-          selectedAccount.accountId,
-          selectedAccount.accountType
-        )
+        if (rebindFromAccountId) {
+          await this.setSessionMapping(
+            sessionHash,
+            selectedAccount.accountId,
+            selectedAccount.accountType,
+            rebindFromAccountId
+          )
+        } else {
+          await this._setSessionMapping(
+            sessionHash,
+            selectedAccount.accountId,
+            selectedAccount.accountType
+          )
+        }
         logger.info(
           `🎯 Created new sticky session mapping: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) for session ${sessionHash}`
         )
@@ -886,7 +899,10 @@ class UnifiedClaudeScheduler {
     const accountsNeedingConcurrencyCheck = []
 
     for (const account of consoleAccounts) {
-      if (excludeSet && excludeSet.has(account.id)) {
+      if (
+        (excludeSet && excludeSet.has(account.id)) ||
+        (allowedTypes && !allowedTypes.has('claude-console'))
+      ) {
         continue
       }
       // 主动检查封禁状态并尝试恢复（在过滤之前执行，确保可以恢复被封禁的账户）
@@ -1057,7 +1073,10 @@ class UnifiedClaudeScheduler {
       logger.info(`📋 Found ${bedrockAccounts.length} total Bedrock accounts`)
 
       for (const account of bedrockAccounts) {
-        if (excludeSet && excludeSet.has(account.id)) {
+        if (
+          (excludeSet && excludeSet.has(account.id)) ||
+          (allowedTypes && !allowedTypes.has('bedrock'))
+        ) {
           continue
         }
         logger.info(
@@ -1194,16 +1213,16 @@ class UnifiedClaudeScheduler {
   // when another active OAuth seat is in the pool, same rule as the scorer, so a pool with zero active
   // seats keeps its sessions where they are. Returns the pool it had to fetch so the caller can reuse it.
   async _checkNonActiveStickySeat(accountId, apiKeyData, requestedModel, poolOptions) {
-    const account = await redis.getClaudeAccount(accountId)
-    if (!account || account.status === 'active') {
-      return { rebind: false, pool: null }
-    }
     let pool
     try {
+      const account = await redis.getClaudeAccount(accountId)
+      if (!account || account.status === 'active') {
+        return { rebind: false, pool: null }
+      }
       pool = await this._getAllAvailableAccounts(apiKeyData, requestedModel, false, poolOptions)
     } catch (error) {
       logger.warn(
-        `⚠️ Could not list pool while checking non-active sticky account ${accountId}: ${error.message}`
+        `⚠️ Could not check non-active sticky account ${accountId}, keeping it: ${error.message}`
       )
       return { rebind: false, pool: null }
     }
