@@ -240,6 +240,118 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
     r3()
   })
 
+  test('sticky session on a created seat re-picks an active seat, deletes the old mapping, then sticks', async () => {
+    const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
+    const active = makeOfficialAccount('acct-active', 50, 100)
+    redis.getAllClaudeAccounts.mockResolvedValue([created, active])
+    redis.getClaudeAccount.mockImplementation(async (id) =>
+      id === 'acct-created' ? created : id === 'acct-active' ? active : null
+    )
+
+    await scheduler.setSessionMapping('sess-created', 'acct-created', 'claude-official')
+    mockRedisDel.mockClear()
+
+    const picked = await scheduler.selectAccountForApiKey(
+      apiKeyData,
+      'sess-created',
+      'claude-opus-5-6',
+      null,
+      { onlyAccountTypes: ['claude-official'] }
+    )
+
+    expect(picked).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+    expect(mockRedisDel).toHaveBeenCalledTimes(1)
+    expect((await scheduler._getSessionMapping('sess-created')).accountId).toBe('acct-active')
+    expect(loadTracker.getEffectiveLoad('acct-created')).toBe(0)
+
+    // Next turn sticks to the new active seat without touching the mapping again.
+    mockRedisDel.mockClear()
+    const next = await scheduler.selectAccountForApiKey(
+      apiKeyData,
+      'sess-created',
+      'claude-opus-5-6',
+      null,
+      { onlyAccountTypes: ['claude-official'] }
+    )
+    expect(next).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+    expect(mockRedisDel).not.toHaveBeenCalled()
+  })
+
+  test('sticky session on a created seat stays put when no active OAuth seat exists', async () => {
+    const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
+    const created2 = { ...makeOfficialAccount('acct-created-2', 0, 12), status: 'created' }
+    redis.getAllClaudeAccounts.mockResolvedValue([created, created2])
+    redis.getClaudeAccount.mockImplementation(async (id) =>
+      id === 'acct-created' ? created : id === 'acct-created-2' ? created2 : null
+    )
+
+    await scheduler.setSessionMapping('sess-created-only', 'acct-created', 'claude-official')
+    mockRedisDel.mockClear()
+    mockRedisSetex.mockClear()
+
+    const picked = await scheduler.selectAccountForApiKey(
+      apiKeyData,
+      'sess-created-only',
+      'claude-opus-5-6',
+      null,
+      { onlyAccountTypes: ['claude-official'] }
+    )
+
+    expect(picked).toEqual({ accountId: 'acct-created', accountType: 'claude-official' })
+    expect(mockRedisDel).not.toHaveBeenCalled()
+    expect(mockRedisSetex).not.toHaveBeenCalled()
+    expect((await scheduler._getSessionMapping('sess-created-only')).accountId).toBe('acct-created')
+  })
+
+  test('sticky session on an active seat does not trigger a pool scan', async () => {
+    const acctA = makeOfficialAccount('acct-a', 50, 100)
+    const acctB = makeOfficialAccount('acct-b', 40, 24)
+    redis.getAllClaudeAccounts.mockResolvedValue([acctA, acctB])
+    redis.getClaudeAccount.mockImplementation(async (id) => (id === 'acct-a' ? acctA : acctB))
+
+    await scheduler.setSessionMapping('sess-active', 'acct-a', 'claude-official')
+    redis.getAllClaudeAccounts.mockClear()
+
+    const picked = await scheduler.selectAccountForApiKey(
+      apiKeyData,
+      'sess-active',
+      'claude-opus-5-6'
+    )
+    expect(picked).toEqual({ accountId: 'acct-a', accountType: 'claude-official' })
+    expect(redis.getAllClaudeAccounts).not.toHaveBeenCalled()
+  })
+
+  test('an excluded higher-priority console account does not win the shared pool', async () => {
+    const claudeConsoleAccountService = require('../src/services/account/claudeConsoleAccountService')
+    const acctA = makeOfficialAccount('acct-a', 40, 48)
+    redis.getAllClaudeAccounts.mockResolvedValue([acctA])
+    claudeConsoleAccountService.getAllAccounts.mockResolvedValueOnce([
+      {
+        id: 'console-top',
+        name: 'Console-top',
+        isActive: true,
+        status: 'active',
+        accountType: 'shared',
+        schedulable: true,
+        priority: 1,
+        maxConcurrentTasks: 0
+      }
+    ])
+
+    const picked = await scheduler.selectAccountForApiKey(
+      apiKeyData,
+      null,
+      'claude-opus-5-6',
+      null,
+      {
+        excludeAccountIds: new Set(['console-top']),
+        bypassSticky: true,
+        persistSticky: false
+      }
+    )
+    expect(picked).toEqual({ accountId: 'acct-a', accountType: 'claude-official' })
+  })
+
   test('bound claude-console account is ignored when onlyAccountTypes restricts to claude-official', async () => {
     const acctA = makeOfficialAccount('acct-a', 40, 48)
     redis.getAllClaudeAccounts.mockResolvedValue([acctA])

@@ -100,8 +100,9 @@ function computeBaseScore(account, options = {}) {
     return 0.5
   }
 
-  // Never let unverified/created seats outrank healthy active accounts.
-  if (account.status && account.status !== 'active') {
+  // Never let unverified/created seats outrank healthy active accounts. Every OAuth write path sets
+  // status, so an empty status is not a known-good seat either.
+  if (account.status !== 'active') {
     return FALLBACK_INACTIVE_SCORE
   }
 
@@ -307,19 +308,20 @@ function selectWeightedAccount(accounts, options = {}) {
 
   // Strictly exclude non-active seats (e.g. status='created') whenever any active OAuth seat exists,
   // while still falling back gracefully if no active seat is available.
-  const activeOfficial = officialAccounts.filter((acc) => !acc.status || acc.status === 'active')
+  const activeOfficial = officialAccounts.filter((acc) => acc.status === 'active')
   const candidatePool = activeOfficial.length > 0 ? activeOfficial : officialAccounts
 
-  // When mixed pools exist, honor higher-priority non-OAuth accounts if strictly prioritized above all OAuth seats.
-  const allSorted = sortAccountsByPriority([...accounts])
-  const bestOverall = allSorted[0]
-  if (!isOfficialOAuthAccount(bestOverall)) {
+  // When mixed pools exist, honor higher-priority non-OAuth accounts if strictly prioritized above
+  // every eligible OAuth seat (candidatePool), ignoring OAuth seats excluded above.
+  const nonOfficialAccounts = accounts.filter((acc) => !isOfficialOAuthAccount(acc))
+  if (nonOfficialAccounts.length > 0) {
+    const bestNonOfficial = sortAccountsByPriority(nonOfficialAccounts)[0]
     const bestOfficialPriority = Math.min(
       ...candidatePool.map((acc) => parseInt(acc.priority, 10) || 50)
     )
-    const bestNonOfficialPriority = parseInt(bestOverall.priority, 10) || 50
+    const bestNonOfficialPriority = parseInt(bestNonOfficial.priority, 10) || 50
     if (bestNonOfficialPriority < bestOfficialPriority) {
-      return bestOverall
+      return bestNonOfficial
     }
   }
 

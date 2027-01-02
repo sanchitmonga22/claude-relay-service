@@ -281,6 +281,77 @@ describe('claudeAccountScorer', () => {
     expect(['acct-created-1', 'acct-created-2']).toContain(fallbackPicked.id)
   })
 
+  test('an OAuth seat with an empty status is treated as non-active, not as active', () => {
+    const active = {
+      id: 'acct-active',
+      status: 'active',
+      claudeSevenDayUtilization: '90',
+      claudeSevenDayResetsAt: hoursFromNow(160)
+    }
+    const emptyStatus = {
+      id: 'acct-empty-status',
+      status: '',
+      claudeSevenDayUtilization: '0',
+      claudeSevenDayResetsAt: hoursFromNow(12)
+    }
+
+    expect(computeBaseScore(emptyStatus, { nowMs: NOW })).toBe(FALLBACK_INACTIVE_SCORE)
+    expect(computeBaseScore({ id: 'acct-no-status' }, { nowMs: NOW })).toBe(FALLBACK_INACTIVE_SCORE)
+
+    const draws = 200
+    for (let i = 0; i < draws; i++) {
+      const picked = selectWeightedAccount([active, emptyStatus], {
+        nowMs: NOW,
+        randomFn: () => (i + 0.5) / draws,
+        reserve: false
+      })
+      expect(picked.id).toBe('acct-active')
+    }
+  })
+
+  test('a non-eligible OAuth seat with top priority does not hide a higher-priority console account', () => {
+    const accounts = [
+      { id: 'oauth-created-top', accountType: 'claude-official', status: 'created', priority: 1 },
+      { id: 'console-mid', accountType: 'claude-console', priority: 10, lastUsedAt: '0' },
+      {
+        id: 'oauth-active-low',
+        accountType: 'claude-official',
+        status: 'active',
+        priority: 50,
+        claudeSevenDayUtilization: '10',
+        claudeSevenDayResetsAt: hoursFromNow(48)
+      }
+    ]
+
+    const picked = selectWeightedAccount(accounts, {
+      nowMs: NOW,
+      randomFn: () => 0.5,
+      reserve: false
+    })
+    expect(picked.id).toBe('console-mid')
+  })
+
+  test('a console account does not beat eligible OAuth seats of equal or higher priority', () => {
+    const accounts = [
+      { id: 'console-low', accountType: 'claude-console', priority: 50, lastUsedAt: '0' },
+      {
+        id: 'oauth-active',
+        accountType: 'claude-official',
+        status: 'active',
+        priority: 50,
+        claudeSevenDayUtilization: '10',
+        claudeSevenDayResetsAt: hoursFromNow(48)
+      }
+    ]
+
+    const picked = selectWeightedAccount(accounts, {
+      nowMs: NOW,
+      randomFn: () => 0.5,
+      reserve: false
+    })
+    expect(picked.id).toBe('oauth-active')
+  })
+
   test('missing weekly reset falls back to 0.15 and saturated model-scoped weekly limit zeroes score before fallback', () => {
     const missingReset = {
       id: 'missing-reset',

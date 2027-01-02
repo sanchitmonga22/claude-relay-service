@@ -462,6 +462,9 @@ class UnifiedClaudeScheduler {
 
       // 如果有会话哈希，检查是否有已映射的账户（故障转移重试时跳过）
       let spilledFromAccount = null
+      // Pool already fetched while checking a non-active sticky seat; reused below instead of rescanning.
+      let prefetchedAccounts = null
+      const poolOptions = { excludeAccountIds: excludeSet, onlyAccountTypes: allowedTypes }
       if (sessionHash && !bypassSticky) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
         if (mappedAccount) {
@@ -481,7 +484,23 @@ class UnifiedClaudeScheduler {
               mappedAccount.accountType,
               effectiveModel
             )
-            if (isAvailable) {
+            let rebindFromNonActiveSeat = false
+            if (isAvailable && mappedAccount.accountType === 'claude-official') {
+              const nonActiveCheck = await this._checkNonActiveStickySeat(
+                mappedAccount.accountId,
+                apiKeyData,
+                effectiveModel,
+                poolOptions
+              )
+              prefetchedAccounts = nonActiveCheck.pool
+              rebindFromNonActiveSeat = nonActiveCheck.rebind
+            }
+            if (rebindFromNonActiveSeat) {
+              logger.warn(
+                `⚠️ Sticky account ${mappedAccount.accountId} is not active while active OAuth seats exist, re-picking for session ${sessionHash}`
+              )
+              await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
+            } else if (isAvailable) {
               const stickyMax = getStickyMaxInflight()
               const stickyLoad =
                 mappedAccount.accountType === 'claude-official'
@@ -513,12 +532,14 @@ class UnifiedClaudeScheduler {
       }
 
       // 获取所有可用账户（传递请求的模型进行过滤）
-      const availableAccounts = await this._getAllAvailableAccounts(
-        apiKeyData,
-        effectiveModel,
-        false, // 仅前缀才走 CCR：默认池不包含 CCR 账户
-        { excludeAccountIds: excludeSet, onlyAccountTypes: allowedTypes }
-      )
+      const availableAccounts =
+        prefetchedAccounts ||
+        (await this._getAllAvailableAccounts(
+          apiKeyData,
+          effectiveModel,
+          false, // 仅前缀才走 CCR：默认池不包含 CCR 账户
+          poolOptions
+        ))
 
       // 如果是粘性溢出：仅当存在并发严格更低的替代账号时溢出，否则仍使用原粘性账号
       if (spilledFromAccount) {
@@ -865,6 +886,9 @@ class UnifiedClaudeScheduler {
     const accountsNeedingConcurrencyCheck = []
 
     for (const account of consoleAccounts) {
+      if (excludeSet && excludeSet.has(account.id)) {
+        continue
+      }
       // 主动检查封禁状态并尝试恢复（在过滤之前执行，确保可以恢复被封禁的账户）
       const wasBlocked = await claudeConsoleAccountService.isAccountBlocked(account.id)
 
@@ -1033,6 +1057,9 @@ class UnifiedClaudeScheduler {
       logger.info(`📋 Found ${bedrockAccounts.length} total Bedrock accounts`)
 
       for (const account of bedrockAccounts) {
+        if (excludeSet && excludeSet.has(account.id)) {
+          continue
+        }
         logger.info(
           `🔍 Checking Bedrock account: ${account.name} - isActive: ${account.isActive}, accountType: ${account.accountType}, schedulable: ${account.schedulable}`
         )
@@ -1161,6 +1188,32 @@ class UnifiedClaudeScheduler {
     }
 
     return availableAccounts
+  }
+
+  // Sticky seat that is schedulable but not 'active' (created, unauthorized, warning...): re-pick only
+  // when another active OAuth seat is in the pool, same rule as the scorer, so a pool with zero active
+  // seats keeps its sessions where they are. Returns the pool it had to fetch so the caller can reuse it.
+  async _checkNonActiveStickySeat(accountId, apiKeyData, requestedModel, poolOptions) {
+    const account = await redis.getClaudeAccount(accountId)
+    if (!account || account.status === 'active') {
+      return { rebind: false, pool: null }
+    }
+    let pool
+    try {
+      pool = await this._getAllAvailableAccounts(apiKeyData, requestedModel, false, poolOptions)
+    } catch (error) {
+      logger.warn(
+        `⚠️ Could not list pool while checking non-active sticky account ${accountId}: ${error.message}`
+      )
+      return { rebind: false, pool: null }
+    }
+    const rebind = pool.some(
+      (acc) =>
+        acc.accountType === 'claude-official' &&
+        acc.accountId !== accountId &&
+        acc.status === 'active'
+    )
+    return { rebind, pool }
   }
 
   // 🔍 检查账户是否可用
