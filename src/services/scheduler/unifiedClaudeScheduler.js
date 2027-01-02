@@ -600,12 +600,25 @@ class UnifiedClaudeScheduler {
       // 如果有会话哈希且允许持久化粘性，建立新的映射
       if (sessionHash && persistSticky) {
         if (rebindFromAccountId) {
-          await this.setSessionMapping(
+          const written = await this.setSessionMapping(
             sessionHash,
             selectedAccount.accountId,
             selectedAccount.accountType,
             rebindFromAccountId
           )
+          if (!written) {
+            // A concurrent turn rebound this session first: follow it so the session stays on one seat.
+            const winner = await this._followConcurrentRebind(
+              sessionHash,
+              selectedAccount.accountId,
+              effectiveModel,
+              excludeSet,
+              allowedTypes
+            )
+            if (winner) {
+              return winner
+            }
+          }
         } else {
           await this._setSessionMapping(
             sessionHash,
@@ -1238,6 +1251,46 @@ class UnifiedClaudeScheduler {
     return { rebind, pool }
   }
 
+  // After losing a conditional rebind write, return the mapping the other turn wrote (when this
+  // request may use it) so both turns land on the same seat. Returns null to keep our own pick.
+  async _followConcurrentRebind(
+    sessionHash,
+    selectedAccountId,
+    requestedModel,
+    excludeSet,
+    allowedTypes
+  ) {
+    try {
+      const current = await this._getSessionMapping(sessionHash)
+      if (
+        !current ||
+        !current.accountId ||
+        current.accountId === selectedAccountId ||
+        (excludeSet && excludeSet.has(current.accountId)) ||
+        (allowedTypes && !allowedTypes.has(current.accountType))
+      ) {
+        return null
+      }
+      if (
+        !(await this._isAccountAvailable(current.accountId, current.accountType, requestedModel))
+      ) {
+        return null
+      }
+      if (current.accountType === 'claude-official') {
+        loadTracker.reserveSelection(current.accountId)
+      }
+      logger.info(
+        `🎯 Session ${sessionHash} was rebound concurrently to ${current.accountId}, following it instead of ${selectedAccountId}`
+      )
+      return { accountId: current.accountId, accountType: current.accountType }
+    } catch (error) {
+      logger.warn(
+        `⚠️ Could not read concurrent rebind for session ${sessionHash}: ${error.message}`
+      )
+      return null
+    }
+  }
+
   // 🔍 检查账户是否可用
   async _isAccountAvailable(accountId, accountType, requestedModel = null) {
     try {
@@ -1526,11 +1579,11 @@ return 0
   // 💾 公共方法：更新粘性会话映射（支持可选原子条件：仅在映射缺失或仍属于失败账号时写入，防止晚到重试覆盖更新的健康映射）
   async setSessionMapping(sessionHash, accountId, accountType, expectedPreviousAccountId = null) {
     if (!sessionHash || !accountId || !accountType) {
-      return
+      return false
     }
     if (!expectedPreviousAccountId) {
       await this._setSessionMapping(sessionHash, accountId, accountType)
-      return
+      return true
     }
     const client = redis.getClientSafe()
     const key = `${this.SESSION_MAPPING_PREFIX}${sessionHash}`
@@ -1552,7 +1605,7 @@ if ok and decoded and decoded.accountId == ARGV[1] then
 end
 return 0
 `
-      await client.eval(
+      const written = await client.eval(
         lua,
         1,
         key,
@@ -1560,12 +1613,14 @@ return 0
         String(ttlSeconds),
         mappingData
       )
-      return
+      return Number(written) === 1
     }
     const current = await this._getSessionMapping(sessionHash)
     if (!current || current.accountId === expectedPreviousAccountId) {
       await this._setSessionMapping(sessionHash, accountId, accountType)
+      return true
     }
+    return false
   }
 
   /**
