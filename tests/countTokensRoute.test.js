@@ -97,4 +97,33 @@ describe('count_tokens route', () => {
     )
     expect(res.statusCode).toBe(503)
   })
+
+  test('passes a pick the scheduler left unmapped to the relay as spilled, so failover does not map it', async () => {
+    const claudeRelayService = require('../src/services/relay/claudeRelayService')
+    unifiedClaudeScheduler.selectAccountForApiKey.mockResolvedValueOnce({
+      accountId: 'acct-a',
+      accountType: 'claude-official',
+      spilled: true
+    })
+    claudeRelayService.relayRequest.mockResolvedValueOnce({
+      statusCode: 200,
+      headers: {},
+      body: JSON.stringify({ input_tokens: 3 })
+    })
+    const req = {
+      apiKey: { id: 'key-1', name: 'key-1', permissions: 'all' },
+      body: { model: 'claude-opus-5-6', messages: [{ role: 'user', content: 'hi' }] },
+      headers: {}
+    }
+    const res = createResponse()
+    res.setHeader = jest.fn()
+    res.send = jest.fn()
+    await countTokensHandler()(req, res)
+
+    expect(claudeRelayService.relayRequest.mock.calls[0][5].initialAccount).toEqual({
+      accountId: 'acct-a',
+      accountType: 'claude-official',
+      spilled: true
+    })
+  })
 })

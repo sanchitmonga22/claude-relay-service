@@ -558,10 +558,16 @@ class UnifiedClaudeScheduler {
           false, // 仅前缀才走 CCR：默认池不包含 CCR 账户
           poolOptions
         ))
-      if (forCountTokens) {
+      if (forCountTokens && availableAccounts.some((acc) => acc.accountType === 'bedrock')) {
+        // Bedrock can only win through the scorer's deterministic priority path, so a fixed draw shows
+        // whether it would. Only then is it left out; a Bedrock-only pool keeps it (501 as before).
+        const wouldPick = selectWeightedAccount(availableAccounts, {
+          requestedModelFamily,
+          randomFn: () => 0,
+          reserve: false
+        })
         const countable = availableAccounts.filter((acc) => acc.accountType !== 'bedrock')
-        // A Bedrock-only pool keeps Bedrock, so the route still answers 501 as before.
-        if (countable.length > 0 && countable.length < availableAccounts.length) {
+        if (wouldPick && wouldPick.accountType === 'bedrock' && countable.length > 0) {
           availableAccounts = countable
           keepStickyMapping = true
         }
@@ -573,7 +579,8 @@ class UnifiedClaudeScheduler {
         const spillCandidates = availableAccounts.filter(
           (acc) =>
             acc.accountId !== spilledFromAccount.accountId &&
-            loadTracker.getEffectiveLoad(acc.accountId) < currentStickyLoad
+            loadTracker.getEffectiveLoad(acc.accountId) < currentStickyLoad &&
+            !(forCountTokens && acc.accountType === 'bedrock')
         )
         if (spillCandidates.length > 0) {
           const spilledAccount = selectWeightedAccount(spillCandidates, {
@@ -632,8 +639,11 @@ class UnifiedClaudeScheduler {
             const winner = await this._followConcurrentRebind(
               sessionHash,
               selectedAccount,
-              availableAccounts,
-              selectionNowMs
+              forCountTokens
+                ? availableAccounts.filter((acc) => acc.accountType !== 'bedrock')
+                : availableAccounts,
+              selectionNowMs,
+              effectiveModel
             )
             if (winner) {
               return winner
@@ -657,7 +667,9 @@ class UnifiedClaudeScheduler {
 
       return {
         accountId: selectedAccount.accountId,
-        accountType: selectedAccount.accountType
+        accountType: selectedAccount.accountType,
+        // Not written to the session mapping, like a spill, so relay failover must not write it either.
+        ...(keepStickyMapping ? { spilled: true } : {})
       }
     } catch (error) {
       logger.error('❌ Failed to select account for API key:', error)
@@ -1273,9 +1285,15 @@ class UnifiedClaudeScheduler {
 
   // A concurrent turn left the same non-active seat first and its mapping won. Use that seat only when
   // this request's next turn would stick to it anyway: it is in this request's pool (so CCR, excluded,
-  // disallowed or model-ineligible accounts are out), and an OAuth winner is 'active' and below the
-  // sticky concurrency limit. Moves this request's load reservation over. Returns null to keep our pick.
-  async _followConcurrentRebind(sessionHash, selectedAccount, pool, selectionNowMs) {
+  // disallowed or model-ineligible accounts are out), it is still available, and an OAuth winner is
+  // 'active' and below the sticky concurrency limit. Moves this request's load reservation over. Returns null to keep our pick.
+  async _followConcurrentRebind(
+    sessionHash,
+    selectedAccount,
+    pool,
+    selectionNowMs,
+    requestedModel
+  ) {
     let current
     try {
       current = await this._getSessionMapping(sessionHash)
@@ -1293,11 +1311,14 @@ class UnifiedClaudeScheduler {
       return null
     }
     const winnerIsOAuth = winner.accountType === 'claude-official'
-    if (
-      winnerIsOAuth &&
-      (winner.status !== 'active' ||
-        loadTracker.getEffectiveLoad(winner.accountId) >= getStickyMaxInflight())
-    ) {
+    if (winnerIsOAuth && winner.status !== 'active') {
+      return null
+    }
+    // The pool is a snapshot from before this turn's write; the winner may have cooled down since.
+    if (!(await this._isAccountAvailable(winner.accountId, winner.accountType, requestedModel))) {
+      return null
+    }
+    if (winnerIsOAuth && loadTracker.getEffectiveLoad(winner.accountId) >= getStickyMaxInflight()) {
       return null
     }
     if (selectedAccount.accountType === 'claude-official') {

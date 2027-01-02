@@ -571,7 +571,12 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
           null,
           { countTokens: true }
         )
-        expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+        // spilled: the pick is not mapped, so relay failover does not map it either.
+        expect(counted).toEqual({
+          accountId: 'acct-active',
+          accountType: 'claude-official',
+          spilled: true
+        })
 
         // Messages requests still get the priority fix: Bedrock beats the eligible OAuth seat.
         const message = await scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-5-6')
@@ -604,7 +609,12 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
           null,
           { countTokens: true }
         )
-        expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+        // spilled: the pick is not mapped, so relay failover does not map it either.
+        expect(counted).toEqual({
+          accountId: 'acct-active',
+          accountType: 'claude-official',
+          spilled: true
+        })
         // Passing over Bedrock means the pick is not what a messages turn would map, so no write.
         expect(mockRedisEval).not.toHaveBeenCalled()
         expect(mockRedisSetex).not.toHaveBeenCalled()
@@ -643,7 +653,12 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
           null,
           { countTokens: true }
         )
-        expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+        // spilled: the pick is not mapped, so relay failover does not map it either.
+        expect(counted).toEqual({
+          accountId: 'acct-active',
+          accountType: 'claude-official',
+          spilled: true
+        })
         // The messages mapping is untouched, so the next messages turn still sticks to Bedrock.
         expect(await scheduler._getSessionMapping('sess-msg-then-count')).toEqual({
           accountId: 'bedrock-10',
@@ -682,7 +697,12 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
           null,
           { countTokens: true }
         )
-        expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+        // spilled: the pick is not mapped, so relay failover does not map it either.
+        expect(counted).toEqual({
+          accountId: 'acct-active',
+          accountType: 'claude-official',
+          spilled: true
+        })
         expect((await scheduler._getSessionMapping('sess-rebind-count')).accountId).toBe(
           'bedrock-10'
         )
@@ -704,6 +724,31 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
       )
       expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
       expect((await scheduler._getSessionMapping('sess-count-new')).accountId).toBe('acct-active')
+    })
+
+    test('count_tokens maps a new session as before when Bedrock is in the pool but cannot win', async () => {
+      const bedrockAccountService = require('../src/services/account/bedrockAccountService')
+      const activeA = makeOfficialAccount('acct-a', 40, 48)
+      redis.getAllClaudeAccounts.mockResolvedValue([activeA])
+      bedrockAccountService.getAllAccounts.mockResolvedValue({
+        success: true,
+        data: [{ ...bedrockAt10().data[0], id: 'bedrock-90', name: 'bedrock-90', priority: 90 }]
+      })
+      try {
+        const counted = await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          'sess-count-low-bedrock',
+          'claude-opus-5-6',
+          null,
+          { countTokens: true }
+        )
+        expect(counted).toEqual({ accountId: 'acct-a', accountType: 'claude-official' })
+        expect((await scheduler._getSessionMapping('sess-count-low-bedrock')).accountId).toBe(
+          'acct-a'
+        )
+      } finally {
+        bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
+      }
     })
 
     test('count_tokens in a Bedrock-only pool still gets Bedrock (the route answers 501 as before)', async () => {
@@ -809,6 +854,26 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
       )
       expect(picked).toEqual({ accountId: 'acct-b', accountType: 'claude-official' })
       expect(loadTracker.getEffectiveLoad('acct-a')).toBe(0)
+    })
+
+    test('does not follow a winning seat that became unavailable after the pool scan', async () => {
+      const original = scheduler._isAccountAvailable.bind(scheduler)
+      const spy = jest
+        .spyOn(scheduler, '_isAccountAvailable')
+        .mockImplementation(async (id, type, model) =>
+          id === 'acct-a' ? false : original(id, type, model)
+        )
+      try {
+        const picked = await losingTurn([created, activeA, activeB], {
+          accountId: 'acct-a',
+          accountType: 'claude-official'
+        })
+        expect(picked).toEqual({ accountId: 'acct-b', accountType: 'claude-official' })
+        expect(loadTracker.getEffectiveLoad('acct-a')).toBe(0)
+        expect(loadTracker.getEffectiveLoad('acct-b')).toBe(1)
+      } finally {
+        spy.mockRestore()
+      }
     })
 
     test('does not follow a winning seat that is already at the sticky concurrency limit', async () => {
