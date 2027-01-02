@@ -1735,11 +1735,13 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
   let attempt = 0
 
   const processRequest = async () => {
+    // countTokens: keep the pre-fix routing so this endpoint is not newly sent to Bedrock/CCR.
     const selection = await unifiedClaudeScheduler.selectAccountForApiKey(
       req.apiKey,
       sessionHash,
       requestedModel,
-      forcedAccountCountTokens
+      forcedAccountCountTokens,
+      { countTokens: true }
     )
     const { accountId, accountType } = selection
 

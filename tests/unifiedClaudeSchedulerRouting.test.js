@@ -62,7 +62,13 @@ jest.mock('../src/services/account/bedrockAccountService', () => ({
   getAllAccounts: jest.fn(async () => ({ success: true, data: [] }))
 }))
 jest.mock('../src/services/account/ccrAccountService', () => ({
-  getAllAccounts: jest.fn(async () => [])
+  getAllAccounts: jest.fn(async () => []),
+  getAccount: jest.fn(async () => null),
+  isSubscriptionExpired: jest.fn(() => false),
+  checkQuotaUsage: jest.fn(async () => {}),
+  isAccountRateLimited: jest.fn(async () => false),
+  isAccountQuotaExceeded: jest.fn(async () => false),
+  isAccountOverloaded: jest.fn(async () => false)
 }))
 jest.mock('../src/services/accountGroupService', () => ({}))
 jest.mock('../src/models/redis', () => ({
@@ -529,6 +535,182 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
       }
     )
     expect(picked).toEqual({ accountId: 'acct-a', accountType: 'claude-official' })
+  })
+
+  describe('count_tokens keeps main routing (the endpoint rejects Bedrock and CCR)', () => {
+    const bedrockAt10 = () => ({
+      success: true,
+      data: [
+        {
+          id: 'bedrock-10',
+          name: 'bedrock-10',
+          isActive: true,
+          accountType: 'shared',
+          schedulable: true,
+          priority: 10
+        }
+      ]
+    })
+
+    test('a new count_tokens session is not sent to Bedrock when only a non-active seat outranks it', async () => {
+      const bedrockAccountService = require('../src/services/account/bedrockAccountService')
+      const created = {
+        ...makeOfficialAccount('acct-created', 0, 12),
+        status: 'created',
+        priority: '1'
+      }
+      const active = makeOfficialAccount('acct-active', 40, 48)
+      redis.getAllClaudeAccounts.mockResolvedValue([created, active])
+      bedrockAccountService.getAllAccounts.mockResolvedValue(bedrockAt10())
+
+      try {
+        const counted = await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          null,
+          'claude-opus-5-6',
+          null,
+          { countTokens: true }
+        )
+        expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+
+        // Messages requests still get the priority fix: Bedrock beats the eligible OAuth seat.
+        const message = await scheduler.selectAccountForApiKey(apiKeyData, null, 'claude-opus-5-6')
+        expect(message).toEqual({ accountId: 'bedrock-10', accountType: 'bedrock' })
+      } finally {
+        bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
+      }
+    })
+
+    test('a count_tokens turn on a created seat stays there instead of re-picking Bedrock', async () => {
+      const bedrockAccountService = require('../src/services/account/bedrockAccountService')
+      const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
+      const active = makeOfficialAccount('acct-active', 40, 48)
+      redis.getAllClaudeAccounts.mockResolvedValue([created, active])
+      redis.getClaudeAccount.mockImplementation(async (id) =>
+        id === 'acct-created' ? created : id === 'acct-active' ? active : null
+      )
+      bedrockAccountService.getAllAccounts.mockResolvedValue(bedrockAt10())
+
+      mockEvalEnabled = true
+      await scheduler.setSessionMapping('sess-count', 'acct-created', 'claude-official')
+      mockRedisEval.mockClear()
+      mockRedisSetex.mockClear()
+
+      try {
+        const counted = await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          'sess-count',
+          'claude-opus-5-6',
+          null,
+          { countTokens: true }
+        )
+        expect(counted).toEqual({ accountId: 'acct-created', accountType: 'claude-official' })
+        expect(mockRedisEval).not.toHaveBeenCalled()
+        expect(mockRedisSetex).not.toHaveBeenCalled()
+        expect((await scheduler._getSessionMapping('sess-count')).accountId).toBe('acct-created')
+      } finally {
+        bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
+      }
+    })
+  })
+
+  describe('two turns leaving the same created seat at once', () => {
+    const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
+    // acct-a ranks first, acct-b second; randomFn 0.99 draws acct-b.
+    const activeA = makeOfficialAccount('acct-a', 80, 24)
+    const activeB = makeOfficialAccount('acct-b', 10, 160)
+
+    // The other turn already replaced the created-seat mapping with `winner`; this turn read the
+    // old mapping before that write, picks acct-b and loses the conditional write.
+    const losingTurn = async (pool, winner, options = {}) => {
+      redis.getAllClaudeAccounts.mockResolvedValue(pool)
+      const byId = Object.fromEntries(pool.map((acc) => [acc.id, acc]))
+      redis.getClaudeAccount.mockImplementation(async (id) => byId[id] || null)
+      mockEvalEnabled = true
+      await scheduler._setSessionMapping('sess-split', winner.accountId, winner.accountType)
+      const spy = jest
+        .spyOn(scheduler, '_getSessionMapping')
+        .mockResolvedValueOnce({ accountId: 'acct-created', accountType: 'claude-official' })
+      try {
+        return await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          'sess-split',
+          'claude-opus-5-6',
+          null,
+          { randomFn: () => 0.99, ...options }
+        )
+      } finally {
+        spy.mockRestore()
+      }
+    }
+
+    test('the losing turn uses the seat the winning turn mapped and drops its own reservation', async () => {
+      const picked = await losingTurn([created, activeA, activeB], {
+        accountId: 'acct-a',
+        accountType: 'claude-official'
+      })
+      expect(picked).toEqual({ accountId: 'acct-a', accountType: 'claude-official' })
+      expect((await scheduler._getSessionMapping('sess-split')).accountId).toBe('acct-a')
+      expect(loadTracker.getEffectiveLoad('acct-a')).toBe(1)
+      expect(loadTracker.getEffectiveLoad('acct-b')).toBe(0)
+    })
+
+    test('does not follow a winning mapping that points at CCR', async () => {
+      const ccrAccountService = require('../src/services/account/ccrAccountService')
+      // A healthy CCR account, reachable only by `ccr,`-prefixed requests.
+      ccrAccountService.getAccount.mockResolvedValue({
+        id: 'ccr-1',
+        name: 'ccr-1',
+        isActive: true,
+        status: 'active',
+        schedulable: true
+      })
+      try {
+        const picked = await losingTurn([created, activeA, activeB], {
+          accountId: 'ccr-1',
+          accountType: 'ccr'
+        })
+        expect(picked).toEqual({ accountId: 'acct-b', accountType: 'claude-official' })
+        expect(loadTracker.getEffectiveLoad('acct-b')).toBe(1)
+      } finally {
+        ccrAccountService.getAccount.mockResolvedValue(null)
+      }
+    })
+
+    test('does not follow a winning mapping that points at another non-active seat', async () => {
+      const created2 = { ...makeOfficialAccount('acct-created-2', 0, 12), status: 'created' }
+      const picked = await losingTurn([created, created2, activeA, activeB], {
+        accountId: 'acct-created-2',
+        accountType: 'claude-official'
+      })
+      expect(picked.accountId).not.toBe('acct-created-2')
+      expect(loadTracker.getEffectiveLoad('acct-created-2')).toBe(0)
+      expect(loadTracker.getEffectiveLoad(picked.accountId)).toBe(1)
+    })
+
+    test('does not follow a winning seat this request may not use', async () => {
+      const picked = await losingTurn(
+        [created, activeA, activeB],
+        { accountId: 'acct-a', accountType: 'claude-official' },
+        { excludeAccountIds: ['acct-a'] }
+      )
+      expect(picked).toEqual({ accountId: 'acct-b', accountType: 'claude-official' })
+      expect(loadTracker.getEffectiveLoad('acct-a')).toBe(0)
+    })
+
+    test('does not follow a winning seat that is already at the sticky concurrency limit', async () => {
+      process.env.CLAUDE_STICKY_MAX_INFLIGHT = '1'
+      loadTracker.reserveSelection('acct-a')
+      // acct-a's load now ranks it below acct-b, so the first draw picks acct-b.
+      const picked = await losingTurn(
+        [created, activeA, activeB],
+        { accountId: 'acct-a', accountType: 'claude-official' },
+        { randomFn: () => 0.01 }
+      )
+      expect(picked).toEqual({ accountId: 'acct-b', accountType: 'claude-official' })
+      expect(loadTracker.getEffectiveLoad('acct-a')).toBe(1)
+      expect(loadTracker.getEffectiveLoad('acct-b')).toBe(1)
+    })
   })
 
   test('bound claude-console account is ignored when onlyAccountTypes restricts to claude-official', async () => {

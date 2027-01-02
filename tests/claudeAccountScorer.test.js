@@ -331,6 +331,46 @@ describe('claudeAccountScorer', () => {
     expect(picked.id).toBe('console-mid')
   })
 
+  test('priorityAgainstAllOfficial keeps the old comparison: any OAuth seat at or above blocks the override', () => {
+    const accounts = [
+      { id: 'oauth-created-top', accountType: 'claude-official', status: 'created', priority: 1 },
+      { id: 'bedrock-mid', accountType: 'bedrock', priority: 10, lastUsedAt: '0' },
+      {
+        id: 'oauth-active-low',
+        accountType: 'claude-official',
+        status: 'active',
+        priority: 50,
+        claudeSevenDayUtilization: '10',
+        claudeSevenDayResetsAt: hoursFromNow(48)
+      }
+    ]
+    const opts = { nowMs: NOW, randomFn: () => 0.5, reserve: false }
+
+    expect(selectWeightedAccount(accounts, opts).id).toBe('bedrock-mid')
+    expect(selectWeightedAccount(accounts, { ...opts, priorityAgainstAllOfficial: true }).id).toBe(
+      'oauth-active-low'
+    )
+    // A non-OAuth account above every OAuth seat still wins, as before.
+    const bedrockTop = [accounts[1], { ...accounts[0], priority: 20 }, accounts[2]]
+    expect(
+      selectWeightedAccount(bedrockTop, { ...opts, priorityAgainstAllOfficial: true }).id
+    ).toBe('bedrock-mid')
+  })
+
+  test('releaseSelection drops one pending reservation and never goes below zero', () => {
+    const tracker = new ClaudeAccountLoadTracker()
+    tracker.reserveSelection('acct-1', NOW, 2000)
+    tracker.reserveSelection('acct-1', NOW + 10, 2000)
+    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(2)
+    tracker.releaseSelection('acct-1', NOW + 20)
+    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(1)
+    tracker.releaseSelection('acct-1', NOW + 20)
+    tracker.releaseSelection('acct-1', NOW + 20)
+    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(0)
+    tracker.releaseSelection('acct-unknown', NOW)
+    expect(tracker.getEffectiveLoad('acct-unknown', NOW)).toBe(0)
+  })
+
   test('a console account does not beat eligible OAuth seats of equal or higher priority', () => {
     const accounts = [
       { id: 'console-low', accountType: 'claude-console', priority: 50, lastUsedAt: '0' },

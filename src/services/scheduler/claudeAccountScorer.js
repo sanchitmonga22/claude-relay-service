@@ -188,6 +188,18 @@ class ClaudeAccountLoadTracker {
     list.push(nowMs + ttlMs)
   }
 
+  // Undo one reserveSelection whose request went to another account instead.
+  releaseSelection(accountId, nowMs = Date.now()) {
+    if (!accountId || this._pruneReservations(accountId, nowMs) === 0) {
+      return
+    }
+    const list = this.reservations.get(accountId)
+    list.pop()
+    if (list.length === 0) {
+      this.reservations.delete(accountId)
+    }
+  }
+
   acquireInflight(accountId, nowMs = Date.now()) {
     if (!accountId) {
       return () => {}
@@ -297,7 +309,10 @@ function selectWeightedAccount(accounts, options = {}) {
     nowMs = Date.now(),
     tracker = loadTracker,
     randomFn = Math.random,
-    reserve = true
+    reserve = true,
+    // count_tokens: compare against every OAuth seat (the pre-fix rule), so a Bedrock/CCR account the
+    // endpoint rejects never wins just because the seats above it are ineligible.
+    priorityAgainstAllOfficial = false
   } = options
 
   // Preserve existing priority-first selection for non-OAuth pools (Console/Bedrock/CCR).
@@ -317,7 +332,9 @@ function selectWeightedAccount(accounts, options = {}) {
   if (nonOfficialAccounts.length > 0) {
     const bestNonOfficial = sortAccountsByPriority(nonOfficialAccounts)[0]
     const bestOfficialPriority = Math.min(
-      ...candidatePool.map((acc) => parseInt(acc.priority, 10) || 50)
+      ...(priorityAgainstAllOfficial ? officialAccounts : candidatePool).map(
+        (acc) => parseInt(acc.priority, 10) || 50
+      )
     )
     const bestNonOfficialPriority = parseInt(bestNonOfficial.priority, 10) || 50
     if (bestNonOfficialPriority < bestOfficialPriority) {

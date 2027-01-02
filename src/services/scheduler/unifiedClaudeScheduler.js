@@ -207,6 +207,9 @@ class UnifiedClaudeScheduler {
     const allowedTypes = toStringSet(options.onlyAccountTypes)
     const bypassSticky = Boolean(options.bypassSticky)
     const persistSticky = options.persistSticky !== false
+    // count_tokens rejects Bedrock/CCR, so it keeps the pre-fix routing: no non-active re-pick and the
+    // priority override compared against every OAuth seat.
+    const forCountTokens = Boolean(options.countTokens)
     try {
       // 🔒 如果有强制绑定的账户（全局会话绑定），仅 claude-official 类型受影响
       if (forcedAccount && forcedAccount.accountId && forcedAccount.accountType) {
@@ -489,7 +492,7 @@ class UnifiedClaudeScheduler {
               effectiveModel
             )
             let rebindFromNonActiveSeat = false
-            if (isAvailable && mappedAccount.accountType === 'claude-official') {
+            if (isAvailable && mappedAccount.accountType === 'claude-official' && !forCountTokens) {
               const nonActiveCheck = await this._checkNonActiveStickySeat(
                 mappedAccount.accountId,
                 apiKeyData,
@@ -560,7 +563,8 @@ class UnifiedClaudeScheduler {
           const spilledAccount = selectWeightedAccount(spillCandidates, {
             requestedModelFamily,
             randomFn: options.randomFn,
-            reserve: true
+            reserve: true,
+            priorityAgainstAllOfficial: forCountTokens
           })
           logger.info(
             `🌊 Sticky account ${spilledFromAccount.accountId} saturated (load=${currentStickyLoad}/${getStickyMaxInflight()}), spilling request to ${spilledAccount.name} (${spilledAccount.accountId}) | ${formatRoutingStats(spilledAccount, { requestedModelFamily })} without overwriting sticky mapping`
@@ -594,18 +598,29 @@ class UnifiedClaudeScheduler {
       const selectedAccount = selectWeightedAccount(availableAccounts, {
         requestedModelFamily,
         randomFn: options.randomFn,
-        reserve: true
+        reserve: true,
+        priorityAgainstAllOfficial: forCountTokens
       })
 
       // 如果有会话哈希且允许持久化粘性，建立新的映射
       if (sessionHash && persistSticky) {
         if (rebindFromAccountId) {
-          await this.setSessionMapping(
+          const written = await this.setSessionMapping(
             sessionHash,
             selectedAccount.accountId,
             selectedAccount.accountType,
             rebindFromAccountId
           )
+          if (!written) {
+            const winner = await this._followConcurrentRebind(
+              sessionHash,
+              selectedAccount,
+              availableAccounts
+            )
+            if (winner) {
+              return winner
+            }
+          }
         } else {
           await this._setSessionMapping(
             sessionHash,
@@ -1238,6 +1253,47 @@ class UnifiedClaudeScheduler {
     return { rebind, pool }
   }
 
+  // A concurrent turn left the same non-active seat first and its mapping won. Use that seat only when
+  // this request's next turn would stick to it anyway: it is in this request's pool (so CCR, excluded,
+  // disallowed or model-ineligible accounts are out), and an OAuth winner is 'active' and below the
+  // sticky concurrency limit. Moves this request's load reservation over. Returns null to keep our pick.
+  async _followConcurrentRebind(sessionHash, selectedAccount, pool) {
+    let current
+    try {
+      current = await this._getSessionMapping(sessionHash)
+    } catch (error) {
+      logger.warn(`⚠️ Could not read rebound mapping for session ${sessionHash}: ${error.message}`)
+      return null
+    }
+    if (!current || current.accountId === selectedAccount.accountId) {
+      return null
+    }
+    const winner = pool.find(
+      (acc) => acc.accountId === current.accountId && acc.accountType === current.accountType
+    )
+    if (!winner) {
+      return null
+    }
+    const winnerIsOAuth = winner.accountType === 'claude-official'
+    if (
+      winnerIsOAuth &&
+      (winner.status !== 'active' ||
+        loadTracker.getEffectiveLoad(winner.accountId) >= getStickyMaxInflight())
+    ) {
+      return null
+    }
+    if (selectedAccount.accountType === 'claude-official') {
+      loadTracker.releaseSelection(selectedAccount.accountId)
+    }
+    if (winnerIsOAuth) {
+      loadTracker.reserveSelection(winner.accountId)
+    }
+    logger.info(
+      `🎯 Session ${sessionHash} was rebound concurrently to ${winner.accountId}, using it instead of ${selectedAccount.accountId}`
+    )
+    return { accountId: winner.accountId, accountType: winner.accountType }
+  }
+
   // 🔍 检查账户是否可用
   async _isAccountAvailable(accountId, accountType, requestedModel = null) {
     try {
@@ -1526,11 +1582,11 @@ return 0
   // 💾 公共方法：更新粘性会话映射（支持可选原子条件：仅在映射缺失或仍属于失败账号时写入，防止晚到重试覆盖更新的健康映射）
   async setSessionMapping(sessionHash, accountId, accountType, expectedPreviousAccountId = null) {
     if (!sessionHash || !accountId || !accountType) {
-      return
+      return false
     }
     if (!expectedPreviousAccountId) {
       await this._setSessionMapping(sessionHash, accountId, accountType)
-      return
+      return true
     }
     const client = redis.getClientSafe()
     const key = `${this.SESSION_MAPPING_PREFIX}${sessionHash}`
@@ -1552,7 +1608,7 @@ if ok and decoded and decoded.accountId == ARGV[1] then
 end
 return 0
 `
-      await client.eval(
+      const written = await client.eval(
         lua,
         1,
         key,
@@ -1560,12 +1616,14 @@ return 0
         String(ttlSeconds),
         mappingData
       )
-      return
+      return Number(written) === 1
     }
     const current = await this._getSessionMapping(sessionHash)
     if (!current || current.accountId === expectedPreviousAccountId) {
       await this._setSessionMapping(sessionHash, accountId, accountType)
+      return true
     }
+    return false
   }
 
   /**
