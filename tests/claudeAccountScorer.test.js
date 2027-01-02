@@ -331,44 +331,32 @@ describe('claudeAccountScorer', () => {
     expect(picked.id).toBe('console-mid')
   })
 
-  test('priorityAgainstAllOfficial keeps the old comparison: any OAuth seat at or above blocks the override', () => {
-    const accounts = [
-      { id: 'oauth-created-top', accountType: 'claude-official', status: 'created', priority: 1 },
-      { id: 'bedrock-mid', accountType: 'bedrock', priority: 10, lastUsedAt: '0' },
-      {
-        id: 'oauth-active-low',
-        accountType: 'claude-official',
-        status: 'active',
-        priority: 50,
-        claudeSevenDayUtilization: '10',
-        claudeSevenDayResetsAt: hoursFromNow(48)
-      }
-    ]
-    const opts = { nowMs: NOW, randomFn: () => 0.5, reserve: false }
-
-    expect(selectWeightedAccount(accounts, opts).id).toBe('bedrock-mid')
-    expect(selectWeightedAccount(accounts, { ...opts, priorityAgainstAllOfficial: true }).id).toBe(
-      'oauth-active-low'
-    )
-    // A non-OAuth account above every OAuth seat still wins, as before.
-    const bedrockTop = [accounts[1], { ...accounts[0], priority: 20 }, accounts[2]]
-    expect(
-      selectWeightedAccount(bedrockTop, { ...opts, priorityAgainstAllOfficial: true }).id
-    ).toBe('bedrock-mid')
-  })
-
-  test('releaseSelection drops only the reservation made at the given time', () => {
+  test('releaseSelection drops one pending reservation per release and never goes below zero', () => {
     const tracker = new ClaudeAccountLoadTracker()
     tracker.reserveSelection('acct-1', NOW, 2000)
     tracker.reserveSelection('acct-1', NOW + 10, 2000)
     expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(2)
     tracker.releaseSelection('acct-1', NOW, 2000, NOW + 20)
     expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(1)
-    // Already released (or never made): no-op, never below zero.
-    tracker.releaseSelection('acct-1', NOW, 2000, NOW + 20)
-    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(1)
+    tracker.releaseSelection('acct-1', NOW + 10, 2000, NOW + 20)
+    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(0)
+    // Nothing pending: no-op, never below zero.
+    tracker.releaseSelection('acct-1', NOW + 10, 2000, NOW + 20)
+    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(0)
     tracker.releaseSelection('acct-unknown', NOW, 2000, NOW)
     expect(tracker.getEffectiveLoad('acct-unknown', NOW)).toBe(0)
+  })
+
+  test('releaseSelection drops the reservation standing in for ours after ours was consumed first', () => {
+    const tracker = new ClaudeAccountLoadTracker()
+    tracker.reserveSelection('acct-b', NOW, 2000) // ours
+    tracker.reserveSelection('acct-b', NOW + 1, 2000) // another request's
+    // The other request starts first and consumes the oldest reservation (ours).
+    const release = tracker.acquireInflight('acct-b', NOW + 2)
+    tracker.releaseSelection('acct-b', NOW, 2000, NOW + 3)
+    expect(tracker.getEffectiveLoad('acct-b', NOW + 3)).toBe(1)
+    release()
+    expect(tracker.getEffectiveLoad('acct-b', NOW + 4)).toBe(0)
   })
 
   test('releaseSelection does not remove a newer reservation once its own has expired', () => {

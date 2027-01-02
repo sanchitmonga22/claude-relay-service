@@ -189,13 +189,16 @@ class ClaudeAccountLoadTracker {
   }
 
   // Undo the reserveSelection made at reservedAtMs when its request went to another account instead.
-  // No-op if that reservation already expired or was consumed, so other requests' reservations stay.
+  // Reservations are interchangeable and acquireInflight consumes the oldest, so this drops the
+  // earliest one that would still be live alongside ours (ours, or a later one standing in for it
+  // after ours was consumed). No-op once ours would have expired, so newer ones are never dropped.
   releaseSelection(accountId, reservedAtMs, ttlMs = RESERVATION_TTL_MS, nowMs = Date.now()) {
-    if (!accountId || this._pruneReservations(accountId, nowMs) === 0) {
+    const expiresAtMs = reservedAtMs + ttlMs
+    if (!accountId || expiresAtMs <= nowMs || this._pruneReservations(accountId, nowMs) === 0) {
       return
     }
     const list = this.reservations.get(accountId)
-    const idx = list.lastIndexOf(reservedAtMs + ttlMs)
+    const idx = list.findIndex((expiry) => expiry >= expiresAtMs)
     if (idx === -1) {
       return
     }
@@ -314,10 +317,7 @@ function selectWeightedAccount(accounts, options = {}) {
     nowMs = Date.now(),
     tracker = loadTracker,
     randomFn = Math.random,
-    reserve = true,
-    // count_tokens: compare against every OAuth seat (the pre-fix rule), so a Bedrock/CCR account the
-    // endpoint rejects never wins just because the seats above it are ineligible.
-    priorityAgainstAllOfficial = false
+    reserve = true
   } = options
 
   // Preserve existing priority-first selection for non-OAuth pools (Console/Bedrock/CCR).
@@ -337,9 +337,7 @@ function selectWeightedAccount(accounts, options = {}) {
   if (nonOfficialAccounts.length > 0) {
     const bestNonOfficial = sortAccountsByPriority(nonOfficialAccounts)[0]
     const bestOfficialPriority = Math.min(
-      ...(priorityAgainstAllOfficial ? officialAccounts : candidatePool).map(
-        (acc) => parseInt(acc.priority, 10) || 50
-      )
+      ...candidatePool.map((acc) => parseInt(acc.priority, 10) || 50)
     )
     const bestNonOfficialPriority = parseInt(bestNonOfficial.priority, 10) || 50
     if (bestNonOfficialPriority < bestOfficialPriority) {

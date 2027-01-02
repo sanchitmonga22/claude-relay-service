@@ -207,8 +207,8 @@ class UnifiedClaudeScheduler {
     const allowedTypes = toStringSet(options.onlyAccountTypes)
     const bypassSticky = Boolean(options.bypassSticky)
     const persistSticky = options.persistSticky !== false
-    // count_tokens rejects Bedrock/CCR, so it keeps the pre-fix routing: no non-active re-pick and the
-    // priority override compared against every OAuth seat.
+    // count_tokens rejects Bedrock (and CCR, which the shared pool never includes): it never takes
+    // Bedrock from a sticky mapping or the shared pool while another account is available.
     const forCountTokens = Boolean(options.countTokens)
     try {
       // 🔒 如果有强制绑定的账户（全局会话绑定），仅 claude-official 类型受影响
@@ -471,8 +471,8 @@ class UnifiedClaudeScheduler {
       // only if the session still points at that seat, so concurrent turns never see it missing and a
       // newer rebind is never overwritten.
       let rebindFromAccountId = null
-      // count_tokens on a session mapped to Bedrock (which that endpoint rejects): pick for this request
-      // only and leave the mapping to the messages turns.
+      // count_tokens had to pass over Bedrock: pick for this request only and leave the session mapping
+      // to the messages turns.
       let keepStickyMapping = false
       const poolOptions = { excludeAccountIds: excludeSet, onlyAccountTypes: allowedTypes }
       if (sessionHash && !bypassSticky) {
@@ -500,7 +500,7 @@ class UnifiedClaudeScheduler {
               effectiveModel
             )
             let rebindFromNonActiveSeat = false
-            if (isAvailable && mappedAccount.accountType === 'claude-official' && !forCountTokens) {
+            if (isAvailable && mappedAccount.accountType === 'claude-official') {
               const nonActiveCheck = await this._checkNonActiveStickySeat(
                 mappedAccount.accountId,
                 apiKeyData,
@@ -550,7 +550,7 @@ class UnifiedClaudeScheduler {
       }
 
       // 获取所有可用账户（传递请求的模型进行过滤）
-      const availableAccounts =
+      let availableAccounts =
         prefetchedAccounts ||
         (await this._getAllAvailableAccounts(
           apiKeyData,
@@ -558,6 +558,14 @@ class UnifiedClaudeScheduler {
           false, // 仅前缀才走 CCR：默认池不包含 CCR 账户
           poolOptions
         ))
+      if (forCountTokens) {
+        const countable = availableAccounts.filter((acc) => acc.accountType !== 'bedrock')
+        // A Bedrock-only pool keeps Bedrock, so the route still answers 501 as before.
+        if (countable.length > 0 && countable.length < availableAccounts.length) {
+          availableAccounts = countable
+          keepStickyMapping = true
+        }
+      }
 
       // 如果是粘性溢出：仅当存在并发严格更低的替代账号时溢出，否则仍使用原粘性账号
       if (spilledFromAccount) {
@@ -571,8 +579,7 @@ class UnifiedClaudeScheduler {
           const spilledAccount = selectWeightedAccount(spillCandidates, {
             requestedModelFamily,
             randomFn: options.randomFn,
-            reserve: true,
-            priorityAgainstAllOfficial: forCountTokens
+            reserve: true
           })
           logger.info(
             `🌊 Sticky account ${spilledFromAccount.accountId} saturated (load=${currentStickyLoad}/${getStickyMaxInflight()}), spilling request to ${spilledAccount.name} (${spilledAccount.accountId}) | ${formatRoutingStats(spilledAccount, { requestedModelFamily })} without overwriting sticky mapping`
@@ -609,8 +616,7 @@ class UnifiedClaudeScheduler {
         requestedModelFamily,
         nowMs: selectionNowMs,
         randomFn: options.randomFn,
-        reserve: true,
-        priorityAgainstAllOfficial: forCountTokens
+        reserve: true
       })
 
       // 如果有会话哈希且允许持久化粘性，建立新的映射

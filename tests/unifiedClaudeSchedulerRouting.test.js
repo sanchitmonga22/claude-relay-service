@@ -537,7 +537,7 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
     expect(picked).toEqual({ accountId: 'acct-a', accountType: 'claude-official' })
   })
 
-  describe('count_tokens keeps main routing (the endpoint rejects Bedrock and CCR)', () => {
+  describe('count_tokens never takes Bedrock while another account is available', () => {
     const bedrockAt10 = () => ({
       success: true,
       data: [
@@ -581,7 +581,7 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
       }
     })
 
-    test('a count_tokens turn on a created seat stays there instead of re-picking Bedrock', async () => {
+    test('a count_tokens turn leaving a created seat picks OAuth over Bedrock and leaves the mapping', async () => {
       const bedrockAccountService = require('../src/services/account/bedrockAccountService')
       const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
       const active = makeOfficialAccount('acct-active', 40, 48)
@@ -604,7 +604,8 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
           null,
           { countTokens: true }
         )
-        expect(counted).toEqual({ accountId: 'acct-created', accountType: 'claude-official' })
+        expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+        // Passing over Bedrock means the pick is not what a messages turn would map, so no write.
         expect(mockRedisEval).not.toHaveBeenCalled()
         expect(mockRedisSetex).not.toHaveBeenCalled()
         expect((await scheduler._getSessionMapping('sess-count')).accountId).toBe('acct-created')
@@ -649,6 +650,77 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
           accountType: 'bedrock'
         })
         expect(loadTracker.getEffectiveLoad('acct-active')).toBe(1)
+      } finally {
+        bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
+      }
+    })
+
+    test('count_tokens after a messages rebind from a created seat to Bedrock still picks OAuth', async () => {
+      const bedrockAccountService = require('../src/services/account/bedrockAccountService')
+      const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
+      const active = makeOfficialAccount('acct-active', 40, 48)
+      redis.getAllClaudeAccounts.mockResolvedValue([created, active])
+      redis.getClaudeAccount.mockImplementation(async (id) =>
+        id === 'acct-created' ? created : id === 'acct-active' ? active : null
+      )
+      bedrockAccountService.getAllAccounts.mockResolvedValue(bedrockAt10())
+      mockEvalEnabled = true
+      await scheduler.setSessionMapping('sess-rebind-count', 'acct-created', 'claude-official')
+
+      try {
+        const message = await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          'sess-rebind-count',
+          'claude-opus-5-6'
+        )
+        expect(message).toEqual({ accountId: 'bedrock-10', accountType: 'bedrock' })
+
+        const counted = await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          'sess-rebind-count',
+          'claude-opus-5-6',
+          null,
+          { countTokens: true }
+        )
+        expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+        expect((await scheduler._getSessionMapping('sess-rebind-count')).accountId).toBe(
+          'bedrock-10'
+        )
+      } finally {
+        bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
+      }
+    })
+
+    test('count_tokens in a pool without Bedrock maps a new session as before', async () => {
+      const active = makeOfficialAccount('acct-active', 40, 48)
+      redis.getAllClaudeAccounts.mockResolvedValue([active])
+
+      const counted = await scheduler.selectAccountForApiKey(
+        apiKeyData,
+        'sess-count-new',
+        'claude-opus-5-6',
+        null,
+        { countTokens: true }
+      )
+      expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+      expect((await scheduler._getSessionMapping('sess-count-new')).accountId).toBe('acct-active')
+    })
+
+    test('count_tokens in a Bedrock-only pool still gets Bedrock (the route answers 501 as before)', async () => {
+      const bedrockAccountService = require('../src/services/account/bedrockAccountService')
+      const claudeConsoleAccountService = require('../src/services/account/claudeConsoleAccountService')
+      redis.getAllClaudeAccounts.mockResolvedValue([])
+      claudeConsoleAccountService.getAllAccounts.mockResolvedValueOnce([])
+      bedrockAccountService.getAllAccounts.mockResolvedValue(bedrockAt10())
+      try {
+        const counted = await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          null,
+          'claude-opus-5-6',
+          null,
+          { countTokens: true }
+        )
+        expect(counted).toEqual({ accountId: 'bedrock-10', accountType: 'bedrock' })
       } finally {
         bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
       }
