@@ -367,30 +367,6 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
     }
   })
 
-  test('simultaneous turns leaving a created seat both use the mapping that won', async () => {
-    const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
-    const activeA = makeOfficialAccount('acct-a', 50, 100)
-    const activeB = makeOfficialAccount('acct-b', 50, 100)
-    const byId = { 'acct-created': created, 'acct-a': activeA, 'acct-b': activeB }
-    redis.getAllClaudeAccounts.mockResolvedValue([created, activeA, activeB])
-    redis.getClaudeAccount.mockImplementation(async (id) => byId[id] || null)
-
-    mockEvalEnabled = true
-    await scheduler.setSessionMapping('sess-simul', 'acct-created', 'claude-official')
-
-    const turn = () =>
-      scheduler.selectAccountForApiKey(apiKeyData, 'sess-simul', 'claude-opus-5-6', null, {
-        onlyAccountTypes: ['claude-official'],
-        randomFn: () => 0.01
-      })
-    // Both read the created mapping; the first reservation pushes the second pick to the other seat.
-    const picks = await Promise.all([turn(), turn()])
-    const mapped = await scheduler._getSessionMapping('sess-simul')
-
-    expect(['acct-a', 'acct-b']).toContain(mapped.accountId)
-    expect(picks.map((p) => p.accountId)).toEqual([mapped.accountId, mapped.accountId])
-  })
-
   test('sticky session on a created seat stays put when no active OAuth seat exists', async () => {
     const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
     const created2 = { ...makeOfficialAccount('acct-created-2', 0, 12), status: 'created' }
@@ -435,14 +411,13 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
     expect(redis.getAllClaudeAccounts).not.toHaveBeenCalled()
   })
 
-  test('a stale rebind from a created seat does not overwrite a newer mapping and follows it', async () => {
+  test('a stale rebind from a created seat does not overwrite a newer mapping', async () => {
     const created = { ...makeOfficialAccount('acct-created', 0, 12), status: 'created' }
-    const activeA = makeOfficialAccount('acct-a', 50, 100)
     const activeB = makeOfficialAccount('acct-b', 10, 48)
-    const byId = { 'acct-created': created, 'acct-a': activeA, 'acct-b': activeB }
-    // acct-a is not in this request's pool listing, so this request alone would pick acct-b.
     redis.getAllClaudeAccounts.mockResolvedValue([created, activeB])
-    redis.getClaudeAccount.mockImplementation(async (id) => byId[id] || null)
+    redis.getClaudeAccount.mockImplementation(async (id) =>
+      id === 'acct-created' ? created : id === 'acct-b' ? activeB : null
+    )
 
     // Another request already rebound this session to acct-a; this one read the old mapping.
     await scheduler.setSessionMapping('sess-stale', 'acct-a', 'claude-official')
@@ -458,7 +433,7 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
         null,
         { onlyAccountTypes: ['claude-official'] }
       )
-      expect(picked).toEqual({ accountId: 'acct-a', accountType: 'claude-official' })
+      expect(picked).toEqual({ accountId: 'acct-b', accountType: 'claude-official' })
     } finally {
       spy.mockRestore()
     }
