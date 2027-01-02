@@ -188,13 +188,18 @@ class ClaudeAccountLoadTracker {
     list.push(nowMs + ttlMs)
   }
 
-  // Undo one reserveSelection whose request went to another account instead.
-  releaseSelection(accountId, nowMs = Date.now()) {
+  // Undo the reserveSelection made at reservedAtMs when its request went to another account instead.
+  // No-op if that reservation already expired or was consumed, so other requests' reservations stay.
+  releaseSelection(accountId, reservedAtMs, ttlMs = RESERVATION_TTL_MS, nowMs = Date.now()) {
     if (!accountId || this._pruneReservations(accountId, nowMs) === 0) {
       return
     }
     const list = this.reservations.get(accountId)
-    list.pop()
+    const idx = list.lastIndexOf(reservedAtMs + ttlMs)
+    if (idx === -1) {
+      return
+    }
+    list.splice(idx, 1)
     if (list.length === 0) {
       this.reservations.delete(accountId)
     }

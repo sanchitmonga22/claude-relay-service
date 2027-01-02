@@ -612,6 +612,47 @@ describe('unifiedClaudeScheduler urgency-weighted routing & sticky shedding', ()
         bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
       }
     })
+
+    test('count_tokens does not reuse a Bedrock mapping written by a messages turn, and leaves it in place', async () => {
+      const bedrockAccountService = require('../src/services/account/bedrockAccountService')
+      const created = {
+        ...makeOfficialAccount('acct-created', 0, 12),
+        status: 'created',
+        priority: '1'
+      }
+      const active = makeOfficialAccount('acct-active', 40, 48)
+      redis.getAllClaudeAccounts.mockResolvedValue([created, active])
+      redis.getClaudeAccount.mockImplementation(async (id) =>
+        id === 'acct-created' ? created : id === 'acct-active' ? active : null
+      )
+      bedrockAccountService.getAllAccounts.mockResolvedValue(bedrockAt10())
+
+      try {
+        const message = await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          'sess-msg-then-count',
+          'claude-opus-5-6'
+        )
+        expect(message).toEqual({ accountId: 'bedrock-10', accountType: 'bedrock' })
+
+        const counted = await scheduler.selectAccountForApiKey(
+          apiKeyData,
+          'sess-msg-then-count',
+          'claude-opus-5-6',
+          null,
+          { countTokens: true }
+        )
+        expect(counted).toEqual({ accountId: 'acct-active', accountType: 'claude-official' })
+        // The messages mapping is untouched, so the next messages turn still sticks to Bedrock.
+        expect(await scheduler._getSessionMapping('sess-msg-then-count')).toEqual({
+          accountId: 'bedrock-10',
+          accountType: 'bedrock'
+        })
+        expect(loadTracker.getEffectiveLoad('acct-active')).toBe(1)
+      } finally {
+        bedrockAccountService.getAllAccounts.mockResolvedValue({ success: true, data: [] })
+      }
+    })
   })
 
   describe('two turns leaving the same created seat at once', () => {

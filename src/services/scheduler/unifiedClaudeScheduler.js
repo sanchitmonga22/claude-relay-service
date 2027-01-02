@@ -471,6 +471,9 @@ class UnifiedClaudeScheduler {
       // only if the session still points at that seat, so concurrent turns never see it missing and a
       // newer rebind is never overwritten.
       let rebindFromAccountId = null
+      // count_tokens on a session mapped to Bedrock (which that endpoint rejects): pick for this request
+      // only and leave the mapping to the messages turns.
+      let keepStickyMapping = false
       const poolOptions = { excludeAccountIds: excludeSet, onlyAccountTypes: allowedTypes }
       if (sessionHash && !bypassSticky) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
@@ -481,6 +484,11 @@ class UnifiedClaudeScheduler {
               `ℹ️ Skipping CCR sticky session mapping for non-CCR request; removing mapping for session ${sessionHash}`
             )
             await this._deleteSessionMappingIfMatches(sessionHash, mappedAccount.accountId)
+          } else if (forCountTokens && mappedAccount.accountType === 'bedrock') {
+            logger.info(
+              `ℹ️ count_tokens does not support Bedrock; selecting another account for session ${sessionHash} without changing its mapping`
+            )
+            keepStickyMapping = true
           } else if (
             (!excludeSet || !excludeSet.has(mappedAccount.accountId)) &&
             (!allowedTypes || allowedTypes.has(mappedAccount.accountType))
@@ -595,15 +603,18 @@ class UnifiedClaudeScheduler {
       }
 
       // 按紧迫度加权剩余额度 + 实时并发阻尼做全池加权调度，避免单账号惊群
+      // Reservation time, so a rebind that follows a concurrent winner can release exactly this one.
+      const selectionNowMs = Date.now()
       const selectedAccount = selectWeightedAccount(availableAccounts, {
         requestedModelFamily,
+        nowMs: selectionNowMs,
         randomFn: options.randomFn,
         reserve: true,
         priorityAgainstAllOfficial: forCountTokens
       })
 
       // 如果有会话哈希且允许持久化粘性，建立新的映射
-      if (sessionHash && persistSticky) {
+      if (sessionHash && persistSticky && !keepStickyMapping) {
         if (rebindFromAccountId) {
           const written = await this.setSessionMapping(
             sessionHash,
@@ -615,7 +626,8 @@ class UnifiedClaudeScheduler {
             const winner = await this._followConcurrentRebind(
               sessionHash,
               selectedAccount,
-              availableAccounts
+              availableAccounts,
+              selectionNowMs
             )
             if (winner) {
               return winner
@@ -1257,7 +1269,7 @@ class UnifiedClaudeScheduler {
   // this request's next turn would stick to it anyway: it is in this request's pool (so CCR, excluded,
   // disallowed or model-ineligible accounts are out), and an OAuth winner is 'active' and below the
   // sticky concurrency limit. Moves this request's load reservation over. Returns null to keep our pick.
-  async _followConcurrentRebind(sessionHash, selectedAccount, pool) {
+  async _followConcurrentRebind(sessionHash, selectedAccount, pool, selectionNowMs) {
     let current
     try {
       current = await this._getSessionMapping(sessionHash)
@@ -1283,7 +1295,7 @@ class UnifiedClaudeScheduler {
       return null
     }
     if (selectedAccount.accountType === 'claude-official') {
-      loadTracker.releaseSelection(selectedAccount.accountId)
+      loadTracker.releaseSelection(selectedAccount.accountId, selectionNowMs)
     }
     if (winnerIsOAuth) {
       loadTracker.reserveSelection(winner.accountId)
