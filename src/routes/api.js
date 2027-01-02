@@ -1734,14 +1734,21 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
   const maxAttempts = 2
   let attempt = 0
 
+  // Account picked by the current attempt, so the retry below only clears a mapping that points at it.
+  let countTokensAccountId = null
+
   const processRequest = async () => {
+    countTokensAccountId = null
+    // countTokens: never take Bedrock (which this endpoint rejects) from the shared pool or a mapping.
     const selection = await unifiedClaudeScheduler.selectAccountForApiKey(
       req.apiKey,
       sessionHash,
       requestedModel,
-      forcedAccountCountTokens
+      forcedAccountCountTokens,
+      { countTokens: true }
     )
     const { accountId, accountType } = selection
+    countTokensAccountId = accountId
 
     if (accountType === 'ccr') {
       throw Object.assign(new Error('Token counting is not supported for CCR accounts'), {
@@ -1867,7 +1874,12 @@ router.post('/v1/messages/count_tokens', authenticateApiKey, async (req, res) =>
         )
         if (attempt < maxAttempts - 1) {
           try {
-            await unifiedClaudeScheduler.clearSessionMapping(sessionHash)
+            // Clear only a mapping that points at the console account that was full. When selection
+            // itself failed, any unusable mapping is already gone, and one it passed over (Bedrock,
+            // kept for the messages turns) must stay.
+            if (countTokensAccountId) {
+              await unifiedClaudeScheduler.clearSessionMapping(sessionHash, countTokensAccountId)
+            }
           } catch (clearError) {
             logger.error('❌ Failed to clear session mapping for count_tokens retry:', clearError)
             if (!res.headersSent) {

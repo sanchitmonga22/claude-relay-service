@@ -281,6 +281,113 @@ describe('claudeAccountScorer', () => {
     expect(['acct-created-1', 'acct-created-2']).toContain(fallbackPicked.id)
   })
 
+  test('an OAuth seat with an empty status is treated as non-active, not as active', () => {
+    const active = {
+      id: 'acct-active',
+      status: 'active',
+      claudeSevenDayUtilization: '90',
+      claudeSevenDayResetsAt: hoursFromNow(160)
+    }
+    const emptyStatus = {
+      id: 'acct-empty-status',
+      status: '',
+      claudeSevenDayUtilization: '0',
+      claudeSevenDayResetsAt: hoursFromNow(12)
+    }
+
+    expect(computeBaseScore(emptyStatus, { nowMs: NOW })).toBe(FALLBACK_INACTIVE_SCORE)
+    expect(computeBaseScore({ id: 'acct-no-status' }, { nowMs: NOW })).toBe(FALLBACK_INACTIVE_SCORE)
+
+    const draws = 200
+    for (let i = 0; i < draws; i++) {
+      const picked = selectWeightedAccount([active, emptyStatus], {
+        nowMs: NOW,
+        randomFn: () => (i + 0.5) / draws,
+        reserve: false
+      })
+      expect(picked.id).toBe('acct-active')
+    }
+  })
+
+  test('a non-eligible OAuth seat with top priority does not hide a higher-priority console account', () => {
+    const accounts = [
+      { id: 'oauth-created-top', accountType: 'claude-official', status: 'created', priority: 1 },
+      { id: 'console-mid', accountType: 'claude-console', priority: 10, lastUsedAt: '0' },
+      {
+        id: 'oauth-active-low',
+        accountType: 'claude-official',
+        status: 'active',
+        priority: 50,
+        claudeSevenDayUtilization: '10',
+        claudeSevenDayResetsAt: hoursFromNow(48)
+      }
+    ]
+
+    const picked = selectWeightedAccount(accounts, {
+      nowMs: NOW,
+      randomFn: () => 0.5,
+      reserve: false
+    })
+    expect(picked.id).toBe('console-mid')
+  })
+
+  test('releaseSelection drops one pending reservation per release and never goes below zero', () => {
+    const tracker = new ClaudeAccountLoadTracker()
+    tracker.reserveSelection('acct-1', NOW, 2000)
+    tracker.reserveSelection('acct-1', NOW + 10, 2000)
+    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(2)
+    tracker.releaseSelection('acct-1', NOW, 2000, NOW + 20)
+    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(1)
+    tracker.releaseSelection('acct-1', NOW + 10, 2000, NOW + 20)
+    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(0)
+    // Nothing pending: no-op, never below zero.
+    tracker.releaseSelection('acct-1', NOW + 10, 2000, NOW + 20)
+    expect(tracker.getEffectiveLoad('acct-1', NOW + 20)).toBe(0)
+    tracker.releaseSelection('acct-unknown', NOW, 2000, NOW)
+    expect(tracker.getEffectiveLoad('acct-unknown', NOW)).toBe(0)
+  })
+
+  test('releaseSelection drops the reservation standing in for ours after ours was consumed first', () => {
+    const tracker = new ClaudeAccountLoadTracker()
+    tracker.reserveSelection('acct-b', NOW, 2000) // ours
+    tracker.reserveSelection('acct-b', NOW + 1, 2000) // another request's
+    // The other request starts first and consumes the oldest reservation (ours).
+    const release = tracker.acquireInflight('acct-b', NOW + 2)
+    tracker.releaseSelection('acct-b', NOW, 2000, NOW + 3)
+    expect(tracker.getEffectiveLoad('acct-b', NOW + 3)).toBe(1)
+    release()
+    expect(tracker.getEffectiveLoad('acct-b', NOW + 4)).toBe(0)
+  })
+
+  test('releaseSelection does not remove a newer reservation once its own has expired', () => {
+    const tracker = new ClaudeAccountLoadTracker()
+    tracker.reserveSelection('acct-b', NOW, 2000)
+    tracker.reserveSelection('acct-b', NOW + 1500, 2000)
+    tracker.releaseSelection('acct-b', NOW, 2000, NOW + 2100)
+    expect(tracker.getEffectiveLoad('acct-b', NOW + 2100)).toBe(1)
+  })
+
+  test('a console account does not beat eligible OAuth seats of equal or higher priority', () => {
+    const accounts = [
+      { id: 'console-low', accountType: 'claude-console', priority: 50, lastUsedAt: '0' },
+      {
+        id: 'oauth-active',
+        accountType: 'claude-official',
+        status: 'active',
+        priority: 50,
+        claudeSevenDayUtilization: '10',
+        claudeSevenDayResetsAt: hoursFromNow(48)
+      }
+    ]
+
+    const picked = selectWeightedAccount(accounts, {
+      nowMs: NOW,
+      randomFn: () => 0.5,
+      reserve: false
+    })
+    expect(picked.id).toBe('oauth-active')
+  })
+
   test('missing weekly reset falls back to 0.15 and saturated model-scoped weekly limit zeroes score before fallback', () => {
     const missingReset = {
       id: 'missing-reset',
